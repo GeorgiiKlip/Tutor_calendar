@@ -1,0 +1,8 @@
+openpyxl>=3.1,<4
+caldav>=3.7,<4
+recurring-ical-events>=3,<4
+pywin32>=306
+PySide6-Essentials>=6.8,<7
+playwright>=1,<2
+requests>=2.31,<3
+PySide6-Addons>=6.8,<7

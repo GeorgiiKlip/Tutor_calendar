@@ -1,0 +1,12 @@
+__pycache__/
+.venv/
+data/
+config/client_secret*.json
+config/
+output/
+*.sqlite3*
+*.env
+TutorPayProgress/tutor_calendar/assets/ege_catalog.json
+TutorPayProgress/*.png
+TutorPayProgress/*.txt
+!TutorPayProgress/requirements.txt
