@@ -7,6 +7,11 @@ import QtCore
 ApplicationWindow {
     id: window
     required property var calendar
+    AssistantWindow { id: assistantWindow; agent: window.calendar.assistant }
+    HomeworkPreview { id: homeworkPreview; controller: window.calendar }
+    TelegramDraft { id: telegramDraft; controller: window.calendar }
+    SchoolHours { id: schoolHours; controller: window.calendar }
+    FrameSizeDialog { id: frameSizeDialog; controller: window.calendar }
     property string section: "calendar"
     property string selectedKey: ""
     readonly property var selectedLesson: calendar.state.lessons.find(lesson => lesson.key === selectedKey) || null
@@ -15,7 +20,7 @@ ApplicationWindow {
         else roomDialog.openFor(l)
     }
     function chat(l) {
-        if (l.telegram) Qt.openUrlExternally(l.telegram)
+        if (l.telegram) calendar.openTelegram(l.key, l.telegram, "", false)
         else roomDialog.openFor(l)
     }
     property bool closeApproved: false
@@ -38,9 +43,11 @@ ApplicationWindow {
     }
 
     onClosing: close => {
-        if (closeApproved)
+        if (calendar.pngState.sending) { close.accepted = false; return }
+        if (closeApproved || (!calendar.saving && !calendar.pendingCount)) {
+            assistantWindow.close()
             return
-        if (calendar.saving || calendar.pendingCount) {
+        } else {
             close.accepted = false
             if (!calendar.saving)
                 closeDialog.open()
@@ -54,6 +61,10 @@ ApplicationWindow {
             errorDialog.open()
         }
         function onCloseReady() { window.close() }
+        function onPreviewReady(key) {
+            if (window.selectedKey === key) homeworkPreview.open()
+        }
+        function onHomeworkSent() { homeworkPreview.close() }
         function onSummaryReady(key, value) {
             if (window.selectedKey !== key) {
                 return
@@ -71,17 +82,30 @@ ApplicationWindow {
         RowLayout {
             Layout.fillWidth: true
             Button { text: "Календарь"; highlighted: window.section === "calendar"; onClicked: window.section = "calendar" }
-            Button { text: "Прогресс учеников"; highlighted: window.section === "progress"; onClicked: window.section = "progress" }
+            Button { text: window.width < 1100 ? "Прогресс" : "Прогресс учеников"; highlighted: window.section === "progress"; onClicked: window.section = "progress" }
             Button { text: (window.width<1100 ? "₽ (" : "Поступления (") + calendar.incomeList.length + ")"; onClicked: incomeDialog.open() }
             Button { text: "Зарплата"; highlighted: window.section === "salary"; onClicked: window.section = "salary" }
             Button { text: "Диаграмма"; highlighted: window.section === "chart"; onClicked: window.section = "chart" }
+            Button { text: "AI-помощник"; onClicked: assistantWindow.launch() }
             Item { Layout.fillWidth: true }
             Button { text: window.width<1100 ? "Excel" : "Открыть Excel"; onClicked: calendar.open_excel() }
             Button {
-                text: "⚙  Настройки"
+                text: window.width < 1100 ? "⚙" : "⚙  Настройки"
                 onClicked: settingsMenu.open()
                 Menu {
                     id: settingsMenu
+                    MenuItem {
+                        text: "Размеры фреймов Holst"
+                        onTriggered: frameSizeDialog.open()
+                    }
+                    MenuItem {
+                        text: "Сверка часов"
+                        onTriggered: schoolHours.open()
+                    }
+                    MenuItem {
+                        text: "Банк заданий ЕГЭ"
+                        onTriggered: calendar.openEgeBank()
+                    }
                     MenuItem {
                         text: "Подключить iCloud"
                         enabled: !calendar.loading && !calendar.saving && !calendar.pendingCount
@@ -209,12 +233,28 @@ ApplicationWindow {
                         }
                         RowLayout {
                             Button { leftPadding: 6; rightPadding: 6; text: "Ссылки"; onClicked: roomDialog.openFor(window.selectedLesson) }
-                            Button { leftPadding: 6; rightPadding: 6; text: "Telegram"; onClicked: window.chat(window.selectedLesson) }
+                            Button {
+                                leftPadding: 6; rightPadding: 6; text: "Telegram"
+                                onClicked: {
+                                    const lesson = window.selectedLesson
+                                    if (lesson.telegram) telegramDraft.openFor(lesson)
+                                    else roomDialog.openFor(lesson)
+                                }
+                            }
                             CheckBox {
                                 text: "ДЗ"
                                 checked: !!window.selectedLesson && window.selectedLesson.given
                                 onClicked: calendar.setHomework(window.selectedKey, checked)
                             }
+                        }
+                        Button {
+                            objectName: "copyHomework"
+                            Layout.fillWidth: true
+                            visible: !!parent.lesson && !!parent.lesson.board && calendar.hasHolst(parent.lesson.key)
+                            enabled: !calendar.pngState.busy && !calendar.holstJobs[window.selectedKey]
+                            text: calendar.pngState.busy && calendar.pngState.key === window.selectedKey
+                                  ? "Собираю ДЗ…" : "Предпросмотр ДЗ"
+                            onClicked: calendar.copyHomework(window.selectedKey, -1)
                         }
                         Button {
                             objectName: "lessonSummary"

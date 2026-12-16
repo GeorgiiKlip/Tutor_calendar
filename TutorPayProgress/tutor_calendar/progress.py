@@ -11,7 +11,7 @@ from PySide6.QtCore import QObject, Signal, Slot, Property, QUrl
 from . import holst, legacy_progress, catalogue, frame_copy
 from .icloud_calendar import MOSCOW
 from .paths import DATA
-from .planning import parse, formatted, read_plan, recommend, extract, GRADES, NUMBER
+from .planning import parse, formatted, read_plan, recommend, extract, GRADES, NUMBER, KEGE
 from .reports.settings import STUDENT_NAMES
 
 
@@ -53,6 +53,8 @@ def summary_blocks(rows, grid, history):
 class Progress(QObject):
     copyUpdate = Signal(str, str, str, bool)
     copyChanged = Signal()
+    framePresence = Signal(str, str, str, bool, bool)
+    framePresenceChanged = Signal()
     changed = Signal()
     ready = Signal(str, str, object)
     warning = Signal(str)
@@ -67,7 +69,16 @@ class Progress(QObject):
         CREATE TABLE IF NOT EXISTS students(name TEXT PRIMARY KEY, settings TEXT);
         CREATE TABLE IF NOT EXISTS events(id TEXT PRIMARY KEY, student TEXT, stamp TEXT, status TEXT);
         CREATE TABLE IF NOT EXISTS cache(student TEXT PRIMARY KEY, fingerprint TEXT, result TEXT);
+        CREATE TABLE IF NOT EXISTS frame_copies(
+            board TEXT, source_id TEXT, copy_id TEXT NOT NULL, present INTEGER NOT NULL,
+            refreshed INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY(board, source_id));
         """)
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            columns = {row[1] for row in self.db.execute("PRAGMA table_info(frame_copies)")}
+            if "refreshed" not in columns:
+                self.db.execute("ALTER TABLE frame_copies ADD COLUMN refreshed INTEGER NOT NULL DEFAULT 0")
         self.student = ""
         self.view = {}
         self.jobs = {}
@@ -75,6 +86,7 @@ class Progress(QObject):
         self._copy_messages = {}
         self._copying = set()
         self.copyUpdate.connect(self.copy_status)
+        self.framePresence.connect(self.record_frame_copy)
         self.changed.connect(self.copyChanged.emit)
         self.ready.connect(self.finish)
 
@@ -83,7 +95,7 @@ class Progress(QObject):
         number = self.view.get("rec", {}).get("primary", "")
         return dict(busy=self.student in self._copying,
                     message=self._copy_messages.get((self.student, number), ""),
-                    available=bool(frame_copy.source_for(number)))
+                    available=bool(frame_copy.source_for(number) or self.kegeBoard(number)))
 
     @Slot(str, str, str, bool)
     def copy_status(self, student, number, message, done):
@@ -94,30 +106,125 @@ class Progress(QObject):
 
     @Slot()
     def sendFrames(self):
+        self._send(self.view.get("rec", {}).get("primary", ""))
+
+    @Slot(str, str)
+    def sendTopicFrames(self, student, number):
+        if student == self.student:
+            self._send(number)
+
+    @Slot(str, str, str)
+    @Slot(str, str, str, bool)
+    def sendFrame(self, student, number, frame_id, refresh=False):
+        if student == self.student and frame_id and any(
+                f["id"] == frame_id and not f.get("kege") for f in self.topicFrames(number)):
+            self._send(number, frame_id, refresh=refresh)
+
+    @Slot(str, str)
+    def checkTopicFrames(self, student, number):
+        if student == self.student:
+            self._send(number, check_only=True)
+
+    @Slot(result="QVariantMap")
+    def frameCopies(self):
+        try:
+            board = frame_copy.destination(self.student, self.calendar.resources)
+        except ValueError:
+            return {}
+        return {source_id: dict(present=bool(present), refreshed=bool(refreshed))
+                for source_id, present, refreshed in self.db.execute(
+                    "SELECT source_id,present,refreshed FROM frame_copies WHERE board=?", (board,))}
+
+    @Slot(str, str, str, bool, bool)
+    def record_frame_copy(self, board, source_id, copy_id, present, refreshed=False):
+        with self.db:
+            changed = self.db.execute("""
+                INSERT INTO frame_copies(board,source_id,copy_id,present,refreshed) VALUES(?,?,?,?,?)
+                ON CONFLICT(board,source_id) DO UPDATE SET
+                    copy_id=excluded.copy_id, present=excluded.present,
+                    refreshed=excluded.refreshed OR (
+                        excluded.present AND frame_copies.copy_id=excluded.copy_id AND frame_copies.refreshed)
+                WHERE frame_copies.copy_id<>excluded.copy_id OR frame_copies.present<>excluded.present
+                    OR (excluded.refreshed AND NOT frame_copies.refreshed)
+            """, (board, source_id, copy_id, present, present and refreshed)).rowcount
+        if changed:
+            self.framePresenceChanged.emit()
+
+    @Slot(str, result=str)
+    def frameMessage(self, number):
+        return self._copy_messages.get((self.student, number), "")
+
+    @Slot(str, result="QVariantList")
+    def topicFrames(self, number):
+        return catalogue.frames(number, self.topicTasks(number))
+
+    @Slot(str, result=str)
+    def kegeBoard(self, number):
+        board = catalogue.boards().get(number)
+        return "https://app.holst.so/board/"+board[0] if board else ""
+
+    @Slot(result="QVariantList")
+    def kegeNumbers(self):
+        return [dict(n=n, title=label) for n, (_, label) in sorted(
+            catalogue.boards().items(), key=lambda pair: int(pair[0]))]
+
+    @Slot()
+    def refreshBank(self):
+        if self.student:
+            self.build(self.student)
+
+    @Slot(str, str, str)
+    def sendKegeFrames(self, student, number, group_id):
+        if student != self.student:
+            return
+        keys = {task["n"] for frame in self.topicFrames(number)
+                if frame.get("kege") and (not group_id or frame["id"] == group_id)
+                for task in frame["items"]}
+        if keys:
+            self._send(number, kege_keys=keys)
+
+    def _send(self, number, selected=None, *, check_only=False, refresh=False, kege_keys=None):
         student = self.student
-        number = self.view.get("rec", {}).get("primary", "")
         source = frame_copy.source_for(number)
+        if kege_keys:
+            source = self.kegeBoard(number)
         if not source or not student or student in self._copying or self.view.get("student") != student:
             return
         try:
             target = frame_copy.destination(student, self.calendar.resources)
         except ValueError as exc:
-            self.copy_status(student, number, str(exc), True)
+            if not check_only:
+                self.copy_status(student, number, str(exc), True)
             return
+        if check_only:
+            frames = [f for f in self.topicFrames(number) if f["id"] and not f.get("kege")]
+        if check_only and not frames:
+            return
+        known = dict(self.db.execute("SELECT source_id,copy_id FROM frame_copies WHERE board=?", (target,)))
         self._copying.add(student)
-        self.copy_status(student, number, "Ищу фреймы в Holst…", False)
+        self.copy_status(student, number, "Проверяю фреймы на доске…" if check_only else "Ищу фреймы в Holst…", False)
         def update(message):
             self.copyUpdate.emit(student, number, message, False)
 
+        def report(frame_id, copy_id, present):
+            self.framePresence.emit(target, frame_id, copy_id, present, refresh and present)
+
         def finish(future):
             try:
-                message = future.result()
+                message = future.result() or ""
             except Exception as exc:
                 detail = str(exc) if isinstance(exc, RuntimeError) and "http" not in str(exc) else "Проверьте доступ к Holst и соединение."
-                message = "Перенос прерван. " + detail
+                message = "Не удалось проверить фреймы в Holst." if check_only else "Перенос прерван. " + detail
             self.copyUpdate.emit(student, number, message, True)
 
-        self.calendar._holst_pool.submit(frame_copy.copy_topic, source, target, number, update).add_done_callback(finish)
+        if check_only:
+            future = self.calendar._holst_pool.submit(frame_copy.check_copies, target, frames, known, report)
+        elif kege_keys:
+            future = self.calendar._holst_pool.submit(frame_copy.copy_kege, number, target, kege_keys, update, known, report)
+        else:
+            future = self.calendar._holst_pool.submit(frame_copy.copy_topic, source, target, number, update,
+                                                      selected, known=known, report=report)
+        future.add_done_callback(finish)
 
     @Property("QVariantMap", notify=changed)
     def state(self):
@@ -211,7 +318,9 @@ class Progress(QObject):
                     cfg["summaries"][arg["key"]] = [arg["source"],arg["text"]]
                 elif action=="add":
                     n = arg["n"].strip().lstrip("№").strip()
-                    if not re.fullmatch(NUMBER,n,re.I):
+                    if re.fullmatch(KEGE,n,re.I):
+                        n = n.upper()
+                    elif not re.fullmatch(NUMBER,n,re.I):
                         raise ValueError("Введите номер, например 132 или 07.06.13")
                     stamp = datetime.strptime(arg["stamp"],"%Y-%m-%d %H:%M").strftime("%Y-%m-%d %H:%M")
                     cfg["attempts"].append(dict(id=uuid4().hex,n=n,grade=arg["grade"],stamp=stamp,
@@ -231,18 +340,11 @@ class Progress(QObject):
             self.warning.emit(str(exc))
             return False
 
-    def build(self, student, force=False):
-        names = [r[0] for r in self.db.execute("SELECT student FROM events UNION SELECT name FROM students ORDER BY 1")]
-        if not student and names:
-            self.student = student = names[0]
-        cfg = self.settings(student)
-        plans = dict(self.db.execute("SELECT * FROM plans"))
-        tasks = parse(plans.get(cfg["plan"],""))
+    def lesson_history(self, student, cfg, now):
         summaries = {}
         if holst.DATABASE.exists():
             with closing(sqlite3.connect(holst.DATABASE.as_uri()+"?mode=ro",uri=True)) as db:
                 summaries = dict(db.execute("SELECT event,summary FROM pairs WHERE summary!='' ORDER BY rowid"))
-        now = datetime.now(MOSCOW).strftime("%Y-%m-%d %H:%M")
         lessons, attempts, upcoming = [], [], ""
         for key, stamp, status in self.db.execute("SELECT id,stamp,status FROM events WHERE student=? ORDER BY stamp",(student,)):
             note = self.calendar.lesson_notes.get(key,("",))[0]
@@ -261,6 +363,25 @@ class Progress(QObject):
             for i,(n,grade) in enumerate(extract(summary)):
                 attempts.append(dict(id=f"{key}:{n}:{i}",stamp=stamp,n=n,grade=grade))
         attempts.extend(cfg["attempts"])
+        return lessons, attempts, upcoming
+
+    def completed_indices(self, student):
+        cfg = self.settings(student)
+        now = datetime.now(MOSCOW).strftime("%Y-%m-%d %H:%M")
+        _, attempts, _ = self.lesson_history(student, cfg, now)
+        return {catalogue.normalize(a["n"]) for a in attempts
+                if cfg["edits"].get(a["id"], a["grade"]) >= 0
+                and re.fullmatch(rf"{KEGE}|\d{{1,2}}\.\d{{1,2}}\.\d{{1,3}}", a["n"], re.I)}
+
+    def build(self, student, force=False):
+        names = [r[0] for r in self.db.execute("SELECT student FROM events UNION SELECT name FROM students ORDER BY 1")]
+        if not student and names:
+            self.student = student = names[0]
+        cfg = self.settings(student)
+        plans = dict(self.db.execute("SELECT * FROM plans"))
+        tasks = parse(plans.get(cfg["plan"],""))
+        now = datetime.now(MOSCOW).strftime("%Y-%m-%d %H:%M")
+        lessons, attempts, upcoming = self.lesson_history(student, cfg, now)
         history = []
         for a in sorted(attempts,key=lambda x:x["stamp"]):
             a["grade"]=cfg["edits"].get(a["id"],a["grade"])

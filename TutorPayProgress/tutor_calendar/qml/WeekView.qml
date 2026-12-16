@@ -168,15 +168,26 @@ Rectangle {
                             id: statusMarker
                             anchors.left: parent.left
                             anchors.top: parent.top
-                            width: event.modelData.action ? 32 : 20; height: Math.min(22, parent.height)
+                            readonly property var lesson: event.modelData
+                            readonly property string actionTitle: lesson.avito ? "Оплата" : lesson.mefodiy ? "Отчёт" : ""
+                            readonly property bool done: lesson.avito ? lesson.paid : lesson.mefodiy && lesson.reported
+                            readonly property string description: lesson.markerStatus + (actionTitle ? "\n" + actionTitle + (done ? " — выполнено" : " — не выполнено") : "")
+                            width: 20; height: Math.min(22, parent.height)
+                            padding: 0
                             enabled: !view.calendar.saving
-                            Accessible.name: "Статус занятия: " + event.modelData.markerStatus
+                            Accessible.name: "Статус занятия: " + description
                             hoverEnabled: true
                             ToolTip.visible: hovered && !statusMenu.opened
-                            ToolTip.text: event.modelData.markerStatus + (event.modelData.action ? "\n" + event.modelData.action + (event.modelData.actionDone ? " — выполнено" : " — не выполнено") : "")
+                            ToolTip.text: description
                             background: Item {}
-                            contentItem: Item {
-                                LessonIndicators { anchors.centerIn: parent; lesson: event.modelData }
+                            contentItem: Label {
+                                readonly property bool missing: statusMarker.actionTitle !== "" && statusMarker.lesson.status === "Проведено"
+                                text: statusMarker.done ? "✓" : missing ? "×" :
+                                      ({"Проведено": "✓", "Запланировано": "◷", "Отменено": "×", "Платная отмена": "●"})[statusMarker.lesson.status] || "○"
+                                color: statusMarker.done ? "#29845a" : missing ? "#c73740" : statusMarker.lesson.color
+                                font.bold: true
+                                horizontalAlignment: Text.AlignHCenter
+                                verticalAlignment: Text.AlignVCenter
                             }
                             onClicked: statusMenu.open()
                             Menu {

@@ -85,6 +85,9 @@ class HolstTest(unittest.TestCase):
         self.launch()
         for frame in FakeDesktop.roots[1:]:
             dots = frame["children"]
+            for dot in dots:
+                self.assertAlmostEqual(dot["width"], 112 / 3)
+                self.assertAlmostEqual(dot["height"], 112 / 3)
             self.assertEqual([d["fill"] for d in dots], ["#E53935", "#FB8C00", "#20B15A"])
             self.assertEqual([(d["x"], d["y"]) for d in dots], [(72,72), (228,72), (384,72)])
         dots.pop()
@@ -95,7 +98,9 @@ class HolstTest(unittest.TestCase):
     def test_manual_resize(self):
         self.launch()
         _, lesson, hw = FakeDesktop.roots
-        self.assertEqual((lesson["width"], hw["width"]), (4000, 4000))
+        self.assertEqual((lesson["width"], hw["width"]), (4000/3, 4000/3))
+        self.assertEqual((lesson["height"], hw["height"]), (6500/3, 4000/3))
+        self.assertAlmostEqual(hw["y"] - lesson["y"], 6500/3 + 700)
         hw["width"] = hw["absoluteBounds"]["width"] = 6100
         hw["children"] = [1]
         self.launch()
@@ -106,6 +111,22 @@ class HolstTest(unittest.TestCase):
         with patch.object(holst, "describe", return_value="ДЗ"):
             holst.process("board", "a", "date", True)
         self.assertEqual(FakeDesktop.shots, [hw["id"]])
+
+    def test_configured_sizes_apply_to_new_pairs(self):
+        self.launch()
+        sizes = dict(lessonWidth=900.5, lessonHeight=1600, homeworkWidth=2200, homeworkHeight=1350)
+        holst.process("board", "a", "date", frame_sizes=sizes)
+        holst.process("board", "b", "date", frame_sizes=sizes)
+        holst.process("board", "c", "date", frame_sizes={"lessonHeight": 1800})
+        _, initial, _, lesson, homework, following, following_homework = FakeDesktop.roots
+        self.assertAlmostEqual(initial["width"], 4000 / 3)
+        self.assertEqual((lesson["width"], lesson["height"]), (900.5, 1600))
+        self.assertEqual((homework["width"], homework["height"]), (2200, 1350))
+        self.assertEqual(homework["x"], lesson["x"])
+        self.assertEqual(homework["y"], lesson["y"] + lesson["height"] + 700)
+        self.assertGreater(following["x"], homework["x"] + homework["width"])
+        self.assertEqual((following["width"], following["height"]), (4000 / 3, 1800))
+        self.assertEqual(following_homework["height"], 4000 / 3)
 
     def test_lost_response(self):
         FakeDesktop.fail = True
@@ -123,7 +144,7 @@ class HolstTest(unittest.TestCase):
             "x": frame["x"] + 400, "y": frame["y"] + 1300}))
         with patch.object(holst, "describe", return_value="Сводка") as describe:
             holst.process("board", "a", "date", True)
-            self.assertEqual(describe.call_args.args[2], {"Урок": [[name, 10, 20]]})
+            self.assertEqual(describe.call_args.args[2], {"Урок": [[name, 30, 60]]})
 
     def test_summary_is_scoped(self):
         self.launch()
@@ -142,3 +163,47 @@ class HolstTest(unittest.TestCase):
         FakeDesktop.roots.pop(1)
         with self.assertRaisesRegex(RuntimeError, "удалён"):
             self.launch()
+
+    def test_completion_markers_cover_copies_without_duplicates(self):
+        script = """
+        const nodes=[];
+        const board={type:"board",findAll:fn=>nodes.filter(fn)};
+        function put(node,parent) {
+            node.parent=parent;
+            Object.defineProperty(node,"absoluteBounds",{get(){
+                const frame=this.parent.type==="frame" ? this.parent : null;
+                return {x:this.x+(frame?.x || 0),y:this.y+(frame?.y || 0),width:this.width,height:this.height};
+            }});
+            node.update=function(props){Object.assign(this,props)};
+            nodes.push(node);
+            return node;
+        }
+        function appendChild(node,options) {
+            if(!options.preserveAbsolute) throw Error("Missing position preservation");
+            const bounds=node.absoluteBounds;
+            node.parent=this;
+            node.x=bounds.x-(this.x || 0); node.y=bounds.y-(this.y || 0);
+        }
+        board.appendChild=appendChild;
+        const frame=put({type:"frame",id:"frame",x:200,y:300,appendChild},board);
+        const hw=put({type:"frame",id:"hw",x:500,y:900,appendChild},board);
+        const image=(id,name,x,parent)=>put({type:"image",id,name,x,y:40,width:220,height:200},parent);
+        const first=image("a","07.06.13 · Задача.png",80,frame);
+        image("b","7.6.13 · Та же задача.png",10,hw);
+        image("c","KEGE-123-20.png",80,hw);
+        image("d","KEGE-123.png",80,hw);
+        image("outside","07.06.13 · Задача без фрейма.png",80,board);
+        image("pending","07.06.14 · Условие.png",80,frame);
+        const holst={board,getResultLink:(id="")=>"https://example.test/"+id,
+          createShape:props=>put({type:"shape",text:"✓",...props},board)};
+        const mark=p=>{""" + holst.MARK_COMPLETED + """};
+        const indices=["07.06.13","KEGE-123-20"];
+        const firstPass=mark(indices).added;
+        first.x+=50;
+        const secondPass=mark(indices).added;
+        const badges=nodes.filter(n=>n.type==="shape").map(n=>[n.link.split("/").at(-1),n.absoluteBounds.x,n.parent.id]);
+        console.log(JSON.stringify({firstPass,secondPass,badges}));
+        """
+        data = json.loads(subprocess.check_output(["node", "-"], input=script.encode()))
+        self.assertEqual(data, dict(firstPass=3, secondPass=0,
+                                    badges=[["a", 288, "frame"], ["b", 468, None], ["c", 538, "hw"]]))

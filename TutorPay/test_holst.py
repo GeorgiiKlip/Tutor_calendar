@@ -85,6 +85,9 @@ class HolstTest(unittest.TestCase):
         self.launch()
         for frame in FakeDesktop.roots[1:]:
             dots = frame["children"]
+            for dot in dots:
+                self.assertAlmostEqual(dot["width"], 112 / 3)
+                self.assertAlmostEqual(dot["height"], 112 / 3)
             self.assertEqual([d["fill"] for d in dots], ["#E53935", "#FB8C00", "#20B15A"])
             self.assertEqual([(d["x"], d["y"]) for d in dots], [(72,72), (228,72), (384,72)])
         dots.pop()
@@ -95,7 +98,9 @@ class HolstTest(unittest.TestCase):
     def test_manual_resize(self):
         self.launch()
         _, lesson, hw = FakeDesktop.roots
-        self.assertEqual((lesson["width"], hw["width"]), (4000, 4000))
+        self.assertEqual((lesson["width"], hw["width"]), (4000/3, 4000/3))
+        self.assertEqual((lesson["height"], hw["height"]), (6500/3, 4000/3))
+        self.assertAlmostEqual(hw["y"] - lesson["y"], 6500/3 + 700)
         hw["width"] = hw["absoluteBounds"]["width"] = 6100
         hw["children"] = [1]
         self.launch()
@@ -123,7 +128,7 @@ class HolstTest(unittest.TestCase):
             "x": frame["x"] + 400, "y": frame["y"] + 1300}))
         with patch.object(holst, "describe", return_value="Сводка") as describe:
             holst.process("board", "a", "date", True)
-            self.assertEqual(describe.call_args.args[2], {"Урок": [[name, 10, 20]]})
+            self.assertEqual(describe.call_args.args[2], {"Урок": [[name, 30, 60]]})
 
     def test_summary_is_scoped(self):
         self.launch()

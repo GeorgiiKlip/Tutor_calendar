@@ -4,16 +4,21 @@ import threading
 from . import schedule_cache, holst
 import json
 import os
+import re
 from pathlib import Path
 from math import ceil
 from calendar import monthrange
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from queue import Empty, SimpleQueue
 from sqlite3 import Error as DatabaseError
+from tempfile import NamedTemporaryFile
+from urllib.parse import quote
 
-from PySide6.QtCore import QProcess, QObject, Property, QSettings, QTimer, QUrl, Signal, Slot
+from openpyxl import Workbook
+from openpyxl.styles import Alignment, Font, PatternFill
+from PySide6.QtCore import QProcess, QObject, Property, QSettings, QStandardPaths, QTimer, QUrl, Signal, Slot
 from PySide6.QtGui import QDesktopServices, QGuiApplication
 from .call_links import call_directory, match_call, save_binding, save_homework, title_key
 from .icloud_calendar import (
@@ -53,11 +58,222 @@ def week_bounds(first, last):
     return first - timedelta(days=first.weekday()), last + timedelta(days=6 - last.weekday())
 
 
+def school_period(year, month, second):
+    return (date(year, month, 16 if second else 1),
+            date(year, month, monthrange(year, month)[1] if second else 15))
+
+
+SCHOOLS = ("UNEXT", "Мефодий")
+SCHOOL_TITLE_TAGS = re.compile(
+    r"\b(?:UNEXT|Мефодий|ЕГЭ[\s./–—-]+инф(?:а|орматика)|инф(?:а|орматика)[\s./–—-]+ЕГЭ)\b",
+    re.I,
+)
+
+
+def school_student_name(title):
+    name = SCHOOL_TITLE_TAGS.sub("", STUDENT_NAMES.get(title, title))
+    name = re.sub(r"\([\s,./–—-]*\)|\[[\s,./–—-]*\]", "", name)
+    return " ".join(name.split()).strip(" -–—.,:;·/|") or "Без имени"
+
+
+def school_rows(lessons, now):
+    rows = []
+    for lesson in sorted(lessons, key=lambda item: item.start):
+        if lesson.source not in SCHOOLS:
+            continue
+        minutes = int((lesson.end - lesson.start).total_seconds() // 60)
+        if minutes <= 0:
+            continue
+        status = lesson.calendar_status
+        checked = status == "Проведено" or (not status and lesson.end <= now)
+        student = school_student_name(lesson.title)
+        rows.append(dict(school=lesson.source, minutes=minutes, included=checked,
+                         start=lesson.start.isoformat(), student=student,
+                         label=f"{lesson.start:%d.%m %H:%M}   {lesson.source} · {student}",
+                         status=status or "Без отметки"))
+    return rows
+
+
+def save_school_hours(path, first, last, rows, source_note=""):
+    book = Workbook()
+    lessons = book.active
+    lessons.title = "Занятия"
+    lessons.append(("Дата", "Ученик", "Время", "Школа", "Минуты", "Статус", "Учтено"))
+    totals = dict.fromkeys(SCHOOLS, 0)
+    for row in rows:
+        start = datetime.fromisoformat(row["start"])
+        lessons.append((start.date(), row["student"], start.time(), row["school"], row["minutes"], row["status"],
+                        "Да" if row["included"] else "Нет"))
+        day, student, time, school, _, status, _ = lessons[lessons.max_row]
+        day.number_format = "dd.mm.yyyy"
+        time.number_format = "hh:mm"
+        student.data_type = school.data_type = status.data_type = "s"
+        if row["included"]:
+            totals[row["school"]] += row["minutes"]
+    lessons.freeze_panes = "B2"
+    lessons.auto_filter.ref = lessons.dimensions
+
+    summary = book.create_sheet("Итоги")
+    summary.append(("Школа", "Учтено, мин", "Академические часы"))
+    for school, minutes in totals.items():
+        summary.append((school, minutes, (minutes * 100 // 45) / 100))
+        summary.cell(summary.max_row, 3).number_format = "0.00"
+    summary.append(())
+    summary.append(("Период", f"{first:%d.%m.%Y} – {last:%d.%m.%Y}"))
+    if source_note:
+        row = summary.max_row + 1
+        summary.append(("Источник", source_note))
+        summary.merge_cells(start_row=row, start_column=2, end_row=row, end_column=3)
+        summary.cell(row, 2).alignment = Alignment(wrap_text=True, vertical="center")
+        summary.row_dimensions[row].height = 48
+
+    for sheet, widths in ((lessons, (15, 36, 12, 16, 12, 24, 12)), (summary, (16, 28, 26))):
+        for cell, width in zip(sheet[1], widths):
+            cell.font = Font(bold=True, color="FFFFFF")
+            cell.fill = PatternFill("solid", fgColor="24445C")
+            sheet.column_dimensions[cell.column_letter].width = width
+
+    with NamedTemporaryFile(suffix=".xlsx", dir=path.parent, delete=False) as handle:
+        temporary = Path(handle.name)
+    try:
+        book.save(temporary)
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
 from .salary import load_statement, save_statement, summarize
 
 
+from .assistant import Assistant
+
+
+def key_for_chat(url):
+    from hashlib import sha256
+    return sha256(url.encode()).hexdigest()
+
+
 class CalendarController(QObject):
+    @Property(QObject, constant=True)
+    def assistant(self):
+        return self._assistant
+
     salaryReady = Signal(int, int, "QVariantMap", str)
+    schoolReady = Signal("QVariantList", str, str)
+
+    @Slot(int, int, bool, bool)
+    def requestSchoolHours(self, year, month, second, local_only):
+        first, last = school_period(year, month, second)
+        days = list(schedule_cache.days_between(first, last))
+        local = {}
+        if self.loaded_period:
+            start, end = self.loaded_period
+            local = {day: self.schedule.get(day, ()) for day in days if start <= day <= end}
+        if len(local) != len(days):
+            try:
+                cached = schedule_cache.read_days(self.cache_email, first, last)
+                local = cached | local
+            except (DatabaseError, OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError):
+                logging.warning("Не удалось прочитать кэш расписания", exc_info=True)
+        missing = [day for day in days if day not in local]
+        if local_only or not missing:
+            self.finish_school_hours(days, local)
+            return
+        if self.loading_schedule:
+            QTimer.singleShot(150, lambda: self.requestSchoolHours(year, month, second, local_only))
+            return
+
+        periods = []
+        start = end = missing[0]
+        for day in missing[1:]:
+            if day - end > timedelta(days=1):
+                periods.append((start, end))
+                start = day
+            end = day
+        periods.append((start, end))
+        keys = set(self.rows) | set(self.lesson_notes) | set(self.reports)
+        email = self.cache_email
+        self.school_fetching = True
+
+        def fetch():
+            saved = []
+            error = ""
+            for start, end in periods:
+                try:
+                    lessons = list(calendar_schedule(start, end, keys))
+                except Exception as exc:
+                    error = str(exc) or type(exc).__name__
+                    break
+                schedule = {day: [] for day in schedule_cache.days_between(start, end)}
+                for lesson in lessons:
+                    schedule[lesson.start.date()].append(lesson)
+                saved.append((start, end, schedule))
+            return saved, error
+
+        future = self.worker.submit(fetch)
+
+        def finish():
+            if not future.done():
+                QTimer.singleShot(150, finish)
+                return
+            self.school_fetching = False
+            if self.cache_email != email:
+                self.schoolReady.emit([], "Аккаунт iCloud изменился. Сформируйте сверку заново.", "")
+                return
+            try:
+                saved, error = future.result()
+            except Exception as exc:
+                self.finish_school_hours(days, local, error=str(exc) or type(exc).__name__)
+                return
+            for start, end, schedule in saved:
+                self.cache_schedule(start, end, schedule)
+                local.update(schedule)
+            self.finish_school_hours(days, local, fetched=bool(saved), error=error)
+
+        finish()
+
+    def finish_school_hours(self, days, schedule, fetched=False, error=""):
+        if not schedule:
+            message = (f"Не удалось загрузить расписание из iCloud. {error}" if error
+                       else "За этот период нет локального расписания.")
+            self.schoolReady.emit([], message, "")
+            return
+        missing = [f"{day:%d.%m}" for day in days if day not in schedule]
+        if missing:
+            note = "Неполное расписание. Даты без данных — " + ", ".join(missing)
+            if error:
+                note += ". Не удалось загрузить их из iCloud."
+        else:
+            note = ("Недостающие дни загружены из iCloud."
+                    if fetched else "Локальное расписание за весь выбранный период.")
+        lessons = (lesson for day in days for lesson in schedule.get(day, ()))
+        pending = {key: status for key, (_, status) in self.pending_statuses.items()}
+        selected = (replace(lesson, calendar_status=pending[lesson.key])
+                    if lesson.key in pending else lesson for lesson in lessons)
+        self.schoolReady.emit(school_rows(selected, datetime.now(MOSCOW)), "", note)
+
+    @Slot(str)
+    def copySchoolHours(self, summary):
+        QGuiApplication.clipboard().setText(summary)
+
+    @Slot(int, int, bool, result=QUrl)
+    def schoolHoursExportUrl(self, year, month, second):
+        first, last = school_period(year, month, second)
+        directory = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DownloadLocation)
+        path = Path(directory) / f"Сверка часов {first:%Y-%m-%d} – {last:%d}.xlsx"
+        return QUrl.fromLocalFile(str(path))
+
+    @Slot(QUrl, int, int, bool, "QVariantList", str, result=str)
+    def exportSchoolHours(self, url, year, month, second, rows, source_note):
+        if not url.isLocalFile():
+            return "Выберите локальный файл для сохранения."
+        path = Path(url.toLocalFile())
+        first, last = school_period(year, month, second)
+        try:
+            save_school_hours(path, first, last, rows, source_note)
+        except (OSError, ValueError) as error:
+            return f"Не удалось сохранить Excel: {error}"
+        return ""
 
     @Slot("QStringList")
     def copySalaryDates(self, dates):
@@ -143,6 +359,11 @@ class CalendarController(QObject):
         self.worker = ThreadPoolExecutor(max_workers=1)
         self._holst_pool = ThreadPoolExecutor(max_workers=3)
         self._holst_jobs = {}
+        self._png_pages = []
+        self._telegram_files = []
+        self.pasteFinished.connect(self.pasteResult)
+        self._png_state = {}
+        self._assistant = Assistant(self)
         self.reports = load_reports()
         self.lesson_notes = load_notes()
         self.pending_statuses = {}
@@ -150,6 +371,7 @@ class CalendarController(QObject):
         self.saving_statuses = False
         self.save_progress = (0, 0)
         self.loading_schedule = False
+        self.school_fetching = False
         self.deferred_edge = 0
         self.reload_call_directory()
         self.report_results = SimpleQueue()
@@ -186,10 +408,9 @@ class CalendarController(QObject):
         except (DatabaseError, OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError):
             logging.warning("Не удалось прочитать кэш расписания", exc_info=True)
 
-    def cache_schedule(self):
+    def cache_schedule(self, first, last, schedule):
         try:
-            schedule_cache.write(self.cache_email, datetime.now(MOSCOW).date(),
-                                 self.schedule, self.loaded_period)
+            schedule_cache.write(self.cache_email, schedule, first, last)
         except (DatabaseError, OSError, ValueError, TypeError, AttributeError):
             logging.warning("Не удалось сохранить кэш расписания", exc_info=True)
 
@@ -212,6 +433,30 @@ class CalendarController(QObject):
             self._appearance = value
             self.settings.setValue("calendar/appearance", value)
             self.appearanceChanged.emit()
+
+    def frame_size_overrides(self):
+        saved = self.settings.value("holst/frameSizes", {})
+        try:
+            return holst.validate_frame_sizes(saved) if isinstance(saved, dict) else {}
+        except ValueError:
+            return {}
+
+    @Slot(result="QVariantMap")
+    def frameSizeSettings(self):
+        return dict(saved=self.frame_size_overrides(), defaults=holst.DEFAULT_FRAME_SIZES,
+                    minimums=holst.FRAME_SIZE_MINIMUMS)
+
+    @Slot("QVariantMap", result=str)
+    def saveFrameSizes(self, values):
+        try:
+            sizes = holst.validate_frame_sizes(values)
+        except ValueError as exc:
+            return str(exc)
+        self.settings.setValue("holst/frameSizes", sizes)
+        self.settings.sync()
+        if self.settings.status() != QSettings.Status.NoError:
+            return "Не удалось сохранить размеры в настройках."
+        return ""
 
     @Property(str, notify=noticeChanged)
     def notice(self):
@@ -357,7 +602,7 @@ class CalendarController(QObject):
 
     @Slot(str, str, result=bool)
     def connectAccount(self, email, password):
-        if self.loading_schedule or self.saving_statuses or self.pending_statuses:
+        if self.loading_schedule or self.school_fetching or self.saving_statuses or self.pending_statuses:
             return False
         try:
             save_account(email, password)
@@ -399,8 +644,10 @@ class CalendarController(QObject):
 
     @Slot(str, bool)
     def setHomework(self, key, given):
-        if key not in self.visible_lessons:
-            return
+        if key in self.visible_lessons:
+            self.save_homework_mark(key, given)
+
+    def save_homework_mark(self, key, given):
         try:
             save_homework(key, given)
             (self.given.add if given else self.given.discard)(key)
@@ -438,16 +685,200 @@ class CalendarController(QObject):
                 self.error.emit("Сводка", str(exc))
                 return
             if saved:
-                self.summaryReady.emit(key, saved)
+                self.show_lesson_summary(key, board, saved)
                 return
         self.run_holst(key, board, stamp, True)
+
+    def show_lesson_summary(self, key, board, summary):
+        self.updateProgress(key)
+        if self.holst_target(key)[0] != board:
+            self.set_notice("Сводка сохранена")
+            return
+        self.summaryReady.emit(key, summary)
+        lesson = self.visible_lessons[key]
+        student = STUDENT_NAMES.get(lesson.title, lesson.title)
+        try:
+            indices = self._progress.completed_indices(student)
+        except (DatabaseError, OSError) as exc:
+            self.error.emit("Маркеры Holst", str(exc))
+            return
+        if not indices:
+            return
+        self._holst_jobs[key] = "Отмечаю задания…"
+        self.holstChanged.emit()
+        future = self._holst_pool.submit(holst.mark_completed, board, indices)
+
+        def finish():
+            if not future.done():
+                QTimer.singleShot(200, self, finish)
+                return
+            self._holst_jobs.pop(key, None)
+            self.holstChanged.emit()
+            try:
+                future.result()
+            except Exception as exc:
+                self.error.emit("Маркеры Holst", str(exc) or "Не удалось отметить выполненные задания.")
+
+        finish()
+
+    pngChanged = Signal()
+    previewReady = Signal(str)
+    homeworkSent = Signal()
+
+    def homework_url(self, key):
+        lesson = self.visible_lessons.get(key)
+        return self.resources.get(title_key(lesson.title), ("", ""))[1] if lesson else ""
+
+    pasteFinished = Signal(bool)
+
+    @Slot(bool)
+    def pasteResult(self, ok):
+        self.set_notice("Вставка запрошена. Проверьте вложения в Telegram." if ok else
+                        "Автовставка отменена. Проверьте чат и буфер перед Ctrl+V.")
+
+    @Slot(str, str, str, bool, result=bool)
+    def openTelegram(self, key, url, text, homework):
+        from . import telegram_desktop
+        try:
+            if not url or url != self.homework_url(key):
+                raise ValueError("Проверьте ссылку Telegram и откройте карточку заново.")
+            link, paste = telegram_desktop.target(url, "" if homework else text.strip())
+            hint = ""
+            if homework:
+                state = self._png_state
+                if (state.get("key") != key or state.get("url") != url or state.get("busy")
+                        or state.get("board") != self.holst_target(key)[0]):
+                    raise ValueError("Откройте предпросмотр ДЗ заново.")
+                folder = telegram_desktop.copy_pages(self._png_pages)
+                if folder is not None:
+                    self._telegram_files.append(folder)
+                hint = f"Скопировано страниц ДЗ: {len(self._png_pages)}."
+                import win32clipboard
+                sequence = win32clipboard.GetClipboardSequenceNumber()
+                self.settings.setValue("telegram/title/" + key_for_chat(url), text.strip())
+            elif paste:
+                QGuiApplication.clipboard().setText(paste)
+                hint = "Текст скопирован."
+            if not QDesktopServices.openUrl(link):
+                raise ValueError((hint + " Не удалось открыть Telegram Desktop. Проверьте установку приложения.").strip())
+            if hint:
+                self.set_notice(hint + " Проверьте чат и нажмите Ctrl+V в Telegram.")
+            if homework and text.strip():
+                import time
+                self.set_notice("Ожидаю поле сообщения Telegram…")
+                future = self._holst_pool.submit(telegram_desktop.paste_when_ready, text.strip(),
+                                                 sequence, time.monotonic() + 6)
+                future.add_done_callback(lambda f: self.pasteFinished.emit(
+                    False if f.cancelled() or f.exception() else f.result()))
+            return True
+        except (ValueError, OSError) as exc:
+            self.error.emit("Telegram", str(exc))
+            return False
+
+    @Slot()
+    def loginTelegram(self):
+        from .homework_telegram import LOGIN
+        try:
+            os.startfile(str(LOGIN))
+        except OSError as exc:
+            self.error.emit("Telegram", str(exc))
+
+    @Slot(bool)
+    def homeworkTelegram(self, send):
+        from . import homework_telegram
+        state = self._png_state
+        if not state.get("images") or state.get("working") or state.get("sent"):
+            return
+        key = state["key"]
+        if state["board"] != self.holst_target(key)[0] or state["url"] != self.homework_url(key):
+            state.update(peer="", message="Ссылки изменились. Откройте предпросмотр заново.")
+            self.pngChanged.emit()
+            return
+        if send and not state.get("peer"):
+            return
+        state.update(working=True, sending=send, login=False)
+        self.pngChanged.emit()
+        future = self._holst_pool.submit(homework_telegram.request, state["url"],
+                                         state.get("peer") if send else None,
+                                         state["images"] if send else None)
+
+        def finish():
+            if self._png_state is not state:
+                return
+            if not future.done():
+                QTimer.singleShot(100, self, finish)
+                return
+            state.update(working=False, sending=False, peer="")
+            try:
+                state.update(future.result())
+            except Exception as exc:
+                state.update(message=str(exc))
+            self.pngChanged.emit()
+            if send and state.get("sent"):
+                self.save_homework_mark(key, True)
+                self.set_notice(f"ДЗ отправлено · {state['student']} · PNG: {state['sent']}")
+                self.homeworkSent.emit()
+
+        finish()
+
+    @Property("QVariantMap", notify=pngChanged)
+    def pngState(self):
+        return dict(self._png_state)
+
+    @Slot(str, int)
+    def copyHomework(self, key, index):
+        from . import homework_png
+        board, _ = self.holst_target(key)
+        if not board or self._png_state.get("busy") or self._png_state.get("sending"):
+            return
+        if index >= 0:
+            if (self._png_state.get("key") != key or self._png_state.get("board") != board
+                    or index >= len(self._png_pages)):
+                return
+            try:
+                homework_png.copy(self._png_pages[index])
+            except Exception as exc:
+                self.error.emit("Копирование ДЗ", str(exc))
+                return
+            self._png_state.update(index=index, count=len(self._png_pages))
+            self.pngChanged.emit()
+            self.set_notice(f"ДЗ в буфере · PNG {index+1} из {len(self._png_pages)}")
+            return
+        self._png_pages = []
+        title = self.visible_lessons[key].title
+        self._png_state = dict(key=key, board=board, busy=True, url=self.homework_url(key),
+                               student=STUDENT_NAMES.get(title, title))
+        self._png_state["chatTitle"] = self.settings.value(
+            "telegram/title/" + key_for_chat(self.homework_url(key)), self._png_state["student"], type=str)
+        self.pngChanged.emit()
+        future = self._holst_pool.submit(homework_png.collect, board)
+
+        def finish():
+            if not future.done():
+                QTimer.singleShot(100, self, finish)
+                return
+            self._png_state["busy"] = False
+            self.pngChanged.emit()
+            try:
+                if self.holst_target(key)[0] != board:
+                    raise ValueError("Карточка изменилась. Скопируйте ДЗ заново.")
+                self._png_pages = future.result()
+                images = [bytes(homework_png.encode(p).toBase64()).decode("ascii") for p in self._png_pages]
+                self._png_state.update(images=images, count=len(images), index=0)
+                self.pngChanged.emit()
+                self.previewReady.emit(key)
+            except Exception as exc:
+                self.error.emit("Копирование ДЗ", str(exc))
+
+        finish()
 
     def run_holst(self, key, board, stamp, read):
         if not board or key in self._holst_jobs:
             return
         self._holst_jobs[key] = "Готовлю сводку…" if read else "Готовлю фреймы…"
         self.holstChanged.emit()
-        future = self._holst_pool.submit(holst.process, board, key, stamp, read)
+        frame_sizes = self.frame_size_overrides() if not read else None
+        future = self._holst_pool.submit(holst.process, board, key, stamp, read, frame_sizes=frame_sizes)
 
         def finish():
             if not future.done():
@@ -461,11 +892,9 @@ class CalendarController(QObject):
                 self.error.emit(f"Holst · {stamp}", str(exc) or "Не удалось получить ответ Holst.")
                 return
             if read:
-                self.updateProgress(key)
-            if read and self.holst_target(key)[0] == board:
-                self.summaryReady.emit(key, result)
+                self.show_lesson_summary(key, board, result)
             else:
-                self.set_notice(f"Holst · {stamp} · " + ("Сводка сохранена" if read else "Фреймы готовы"))
+                self.set_notice(f"Holst · {stamp} · Фреймы готовы")
 
         finish()
 
@@ -480,38 +909,56 @@ class CalendarController(QObject):
                 return
         if not call and not board:
             return
-        target, stamp = self.holst_target(key)
-        if target and target == holst.board_id(board):
-            self.run_holst(key, target, stamp, False)
+
+        def finish_launch(browser_error=""):
+            errors = [browser_error] if browser_error else []
+            if board:
+                try:
+                    if QUrl(board).host() == "app.holst.so":
+                        os.startfile("holst://open?url=" + quote(board, safe=""))
+                        target, stamp = self.holst_target(key)
+                        if target and target == holst.board_id(board):
+                            self.run_holst(key, target, stamp, False)
+                    elif not QDesktopServices.openUrl(QUrl(board)):
+                        errors.append("Не удалось открыть ссылку на доску.")
+                except OSError:
+                    errors.append("Не удалось открыть доску. Проверьте, что установлен Holst Desktop.")
+            if errors:
+                self.error.emit("Запуск урока", "\n".join(errors))
+
+        if not call:
+            finish_launch()
+            return
+
         script = Path(__file__).with_name("yandex_windows.ps1")
         try:
             code = script.read_text(encoding="utf-8-sig")
         except OSError as error:
-            self.error.emit("Запуск урока", str(error))
+            finish_launch(str(error))
             return
         job = QProcess(self)
         self._browser_job = job
         job.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
 
-        def finish(exit_code):
+        def finish(exit_code, exit_status=QProcess.ExitStatus.NormalExit):
             if self._browser_job is not job:
                 return
             self._browser_job = None
             output = bytes(job.readAllStandardOutput()).decode("utf-8", "replace").strip()
             job.deleteLater()
-            if exit_code:
-                self.error.emit("Запуск урока", output or "Не удалось открыть вкладки Яндекс Браузера.")
+            failed = exit_code != 0 or exit_status == QProcess.ExitStatus.CrashExit
+            finish_launch((output or "Не удалось открыть Телемост в группе Window 2.") if failed else "")
 
         def timeout():
             if self._browser_job is job:
                 job.kill()
 
-        job.finished.connect(lambda status, _: finish(status))
+        job.finished.connect(finish)
         job.errorOccurred.connect(lambda error: finish(1) if error == QProcess.ProcessError.FailedToStart else None)
         shell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
         job.start(str(shell), ["-NoProfile", "-NonInteractive", "-Command", code])
         # Only the fixed helper is executable. Lesson URLs travel as JSON on stdin.
-        job.write((json.dumps({"call": call, "board": board}) + "\n").encode())
+        job.write((json.dumps({"call": call}) + "\n").encode())
         job.closeWriteChannel()
         QTimer.singleShot(20000, self, timeout)
 
@@ -537,8 +984,15 @@ class CalendarController(QObject):
         lesson = self.visible_lessons[key]
         student = STUDENT_NAMES.get(lesson.title, lesson.title)
         minutes = (lesson.end - lesson.start).total_seconds() / 60
+        board, _ = self.holst_target(key)
+        topic = ""
+        if board:
+            try:
+                topic = holst.summary_topic(holst.cached(board, key))
+            except (DatabaseError, OSError):
+                logging.warning("Не удалось прочитать тему занятия для отчёта", exc_info=True)
         return {
-            "teacher": DEFAULT_TEACHER, "student": student, "schools": SCHOOLS,
+            "teacher": DEFAULT_TEACHER, "student": student, "schools": SCHOOLS, "lessonTopic": topic,
             "studentSchools": STUDENT_SCHOOLS, "subjects": LESSONS_NAMES,
             "durations": [str(value) for value in DURATIONS],
             "durationIndex": min(range(len(DURATIONS)), key=lambda index: abs(DURATIONS[index] - minutes)),
@@ -597,11 +1051,12 @@ class CalendarController(QObject):
     def load_schedule(self):
         if self.saving_statuses:
             return
+        today = datetime.now(MOSCOW).date()
+        first, last = schedule_cache.bounds(today)
         if self.loaded_period and not self.cached:
-            self.fetch_period(*self.loaded_period)
-        else:
-            today = datetime.now(MOSCOW).date()
-            self.fetch_period(*schedule_cache.bounds(today))
+            first = min(first, self.loaded_period[0])
+            last = max(last, self.loaded_period[1])
+        self.fetch_period(first, last)
 
     def fetch_period(self, first, last):
         if self.loading_schedule or self.saving_statuses:
@@ -631,12 +1086,12 @@ class CalendarController(QObject):
             schedule.setdefault(lesson.start.date(), []).append(lesson)
         self.schedule = schedule
         self.updateProgress()
+        self.cache_schedule(first, last, schedule)
         if self.loaded_period:
             first = min(first, self.loaded_period[0])
             last = max(last, self.loaded_period[1])
         self.loaded_period = first, last
         self.cached = False
-        self.cache_schedule()
         try:
             rows = load_rows()
         except Exception as error:
@@ -728,6 +1183,7 @@ class CalendarController(QObject):
                 self.changed.emit()
                 self.set_notice(f"Ошибка сохранения в iCloud: {error}")
                 return
+            updated_days = set()
             for lesson, status in changes:
                 if lesson.key in failures:
                     continue
@@ -738,8 +1194,10 @@ class CalendarController(QObject):
                     for item in self.schedule.get(day, ())
                 ]
                 self.pending_statuses.pop(lesson.key, None)
+                updated_days.add(day)
             self.saving_statuses = False
-            self.cache_schedule()
+            for day in updated_days:
+                self.cache_schedule(day, day, self.schedule)
             self.render()
             remaining = len(self.pending_statuses)
             summary = f"Сохранено в iCloud: {len(changes) - len(failures)}. Несохранённых: {remaining}."
@@ -778,6 +1236,20 @@ class CalendarController(QObject):
         rows[lesson.key] = (lesson.start.replace(tzinfo=None), lesson.title, payment, lesson.amount)
         if self.commit(rows) and payment == PAID:
             self.select_status(lesson, "Проведено", save_automatically=True)
+
+    @Slot()
+    def openEgeBank(self):
+        import subprocess
+        import sys
+
+        script = Path(__file__).resolve().parents[1] / "ege_import.py"
+        try:
+            if not script.is_file():
+                raise FileNotFoundError(f"Файл не найден: {script}")
+            subprocess.Popen([sys.executable, str(script)], cwd=script.parent,
+                             creationflags=subprocess.CREATE_NO_WINDOW)
+        except OSError as error:
+            self.error.emit("Банк заданий ЕГЭ", str(error))
 
     @Slot()
     def open_excel(self):

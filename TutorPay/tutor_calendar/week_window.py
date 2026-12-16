@@ -55,7 +55,14 @@ def week_bounds(first, last):
 from .salary import load_statement, save_statement, summarize
 
 
+from .assistant import Assistant
+
+
 class CalendarController(QObject):
+    @Property(QObject, constant=True)
+    def assistant(self):
+        return self._assistant
+
     salaryReady = Signal(int, int, "QVariantMap", str)
 
     @Slot("QStringList")
@@ -142,6 +149,7 @@ class CalendarController(QObject):
         self.worker = ThreadPoolExecutor(max_workers=1)
         self._holst_pool = ThreadPoolExecutor(max_workers=3)
         self._holst_jobs = {}
+        self._assistant = Assistant(self)
         self.reports = load_reports()
         self.lesson_notes = load_notes()
         self.pending_statuses = {}

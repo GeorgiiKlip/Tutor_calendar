@@ -23,7 +23,7 @@ Dialog {
         late.currentIndex = 0
         homework.currentIndex = 0
         school.currentIndex = 0
-        topic.clear()
+        topic.text = defaults.lessonTopic || ""
         chooseSchool()
         open()
     }

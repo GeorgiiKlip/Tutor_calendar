@@ -1,3 +1,4 @@
+import sqlite3
 import tempfile
 import unittest
 from concurrent.futures import Future
@@ -98,4 +99,54 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(p.state["rec"]["mode"],"Codex")
         p.act("position",dict(n="17"))
         self.assertEqual(pool.calls,2)
+
+    def test_frame_copy_state_persists_per_board(self):
+        board_a = "11111111-2222-4333-8444-555555555555"
+        board_b = "11111111-2222-4333-8444-555555555556"
+        self.cal.resources = {"a": (f"https://app.holst.so/board/{board_a}", ""),
+                              "b": (f"https://app.holst.so/board/{board_b}", "")}
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "progress.sqlite3"
+            db = sqlite3.connect(path)
+            with db:
+                db.execute("""CREATE TABLE frame_copies (
+                    board TEXT, source_id TEXT, copy_id TEXT NOT NULL, present INTEGER NOT NULL,
+                    PRIMARY KEY(board, source_id))""")
+                db.execute("INSERT INTO frame_copies VALUES (?,?,?,?)", (board_a, "original", "copy", 1))
+            db.close()
+            p = progress.Progress(self.cal, path)
+            p.open("A")
+            self.assertEqual(p.frameCopies(), {"original": {"present": True, "refreshed": False}})
+            p.record_frame_copy(board_a, "original", "copy", True, True)
+            p.record_frame_copy(board_a, "original", "copy", True)
+            p.db.close()
+
+            p = progress.Progress(self.cal, path)
+            try:
+                p.open("A")
+                self.assertEqual(p.frameCopies(), {"original": {"present": True, "refreshed": True}})
+                p.record_frame_copy(board_a, "original", "copy", False)
+                self.assertEqual(p.frameCopies(), {"original": {"present": False, "refreshed": False}})
+                p.open("B")
+                self.assertEqual(p.frameCopies(), {})
+            finally:
+                p.db.close()
+
+    def test_completed_indices_use_only_the_students_recorded_attempts(self):
+        p = self.p
+        stamp = "2026-01-01 11:00"
+        with tempfile.TemporaryDirectory() as temp, patch.object(progress.holst, "DATABASE", Path(temp) / "holst.db"):
+            db = progress.holst.connect_db()
+            with db:
+                db.execute("INSERT INTO pairs(board,event,token,stamp,summary) VALUES(?,?,?,?,?)", (
+                    "board", "lesson", "token", stamp,
+                    "Решили 7.6.13.\nKEGE-42-20 — не решили.\nДомашнее задание\nРешить 07.06.14."))
+            db.close()
+            with p.db:
+                p.db.execute("INSERT INTO events VALUES(?,?,?,?)", ("lesson", "A", stamp, "Проведено"))
+            self.assertTrue(p.act("add", dict(n="KEGE-51-21", stamp=stamp, grade=0, title="", topic="")))
+            self.assertEqual(p.completed_indices("A"), {"07.06.13", "KEGE-51-21"})
+            self.assertEqual(p.completed_indices("B"), set())
+            self.assertTrue(p.act("grade", dict(id="lesson:7.6.13:0", grade=-1)))
+            self.assertEqual(p.completed_indices("A"), {"KEGE-51-21"})
 

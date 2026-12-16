@@ -31,7 +31,23 @@ def connect():
         is_actual INTEGER, condition TEXT, original_html TEXT, card_path TEXT, attachments TEXT,
         answer TEXT, ai_solution_path TEXT, solution_verified INTEGER DEFAULT 0,
         holst_board_id TEXT, holst_object_ids TEXT, content_hash TEXT, updated_at TEXT)""")
+    db.execute("""CREATE TABLE IF NOT EXISTS board_numbers(
+        board TEXT, task TEXT, ordinal INTEGER NOT NULL CHECK(ordinal>0),
+        PRIMARY KEY(board,task), UNIQUE(board,ordinal))""")
     return db
+
+
+def board_number(db, board, key):
+    row = db.execute("SELECT ordinal FROM board_numbers WHERE board=? AND task=?",
+                     (board, key)).fetchone()
+    if row:
+        return row[0]
+    with db:
+        db.execute("""INSERT OR IGNORE INTO board_numbers
+                      SELECT ?, ?, COALESCE(MAX(ordinal),0)+1 FROM board_numbers WHERE board=?""",
+                   (board, key, board))
+    return db.execute("SELECT ordinal FROM board_numbers WHERE board=? AND task=?",
+                      (board, key)).fetchone()[0]
 
 
 def download(url):
@@ -48,13 +64,24 @@ def download(url):
     raise ValueError("Слишком много перенаправлений")
 
 
-def render(page, raw, path):
+CARD_TITLES = {1: "№1 · Графы", 9: "№9 · Электронные таблицы"}
+
+
+def render(page, raw, path, number, ordinal=None):
     page.set_content("""<!doctype html><meta charset="utf-8">
         <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'">
         <style>body{margin:0}article{width:820px;padding:28px;font:21px/1.45 'Times New Roman';
         overflow-wrap:anywhere}p{margin:0 0 10px}img{max-width:100%;height:auto}
-        table{border-collapse:collapse}td,th{border:1px solid;padding:4px}</style><article>"""
-        + raw + "</article>")
+        table{border-collapse:collapse}td,th{border:1px solid;padding:4px}
+        article{position:relative}
+        article[data-order]:after{content:attr(data-order);position:absolute;right:28px;top:24px;
+        font:700 24px/36px 'Segoe UI',sans-serif;color:#075e53;background:#e4f5f0;
+        min-width:36px;padding:0 6px;border-radius:8px;text-align:center}
+        article:before{content:attr(data-title);display:block;color:#173552;
+        font:600 22px/30px 'Segoe UI',sans-serif;margin-bottom:12px}
+        </style>"""
+        + f'<article data-title="{CARD_TITLES[number]}"'
+        + (f' data-order="{int(ordinal)}"' if ordinal else '') + '>' + raw + "</article>")
     card = page.locator("article")
     if not card.evaluate("e=>e.scrollWidth<=e.clientWidth && [...e.querySelectorAll('img')].every(i=>i.naturalWidth>0)"):
         raise ValueError("Изображение отсутствует или условие выходит за край")
@@ -112,14 +139,24 @@ def collect(db, numbers=(1, 9), origin="", actual=True, refresh=False):
                 digest.update(str(t["key"]).encode())
                 card = folder / (key + ".png")
                 old = db.execute("SELECT * FROM tasks WHERE id=?", (key,)).fetchone()
-                if not old or old["content_hash"] != digest.hexdigest() or not card.exists():
-                    condition = render(page, t["text"], card)
+                if refresh or not old or old["content_hash"] != digest.hexdigest() or not card.exists():
+                    ordinal = (board_number(db, old["holst_board_id"], key)
+                               if old and old["holst_board_id"] else None)
+                    condition = render(page, t["text"], card, n, ordinal)
                     subtype = ("Расстояния" if "длин" in condition.lower() else "Соответствие вершин") if n == 1 else (
                         "Повторения" if "повтор" in condition.lower() else "Сравнение чисел")
-                    db.execute("""INSERT OR REPLACE INTO tasks
+                    db.execute("""INSERT INTO tasks
                         (id,exam_number,block,subtype,difficulty,source,source_id,source_url,origin,
                         year,is_actual,condition,original_html,card_path,attachments,answer,content_hash,updated_at)
-                        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                        ON CONFLICT(id) DO UPDATE SET
+                        condition=excluded.condition, original_html=excluded.original_html,
+                        attachments=excluded.attachments, answer=excluded.answer,
+                        updated_at=excluded.updated_at, content_hash=excluded.content_hash,
+                        difficulty=excluded.difficulty, origin=excluded.origin, year=excluded.year,
+                        is_actual=excluded.is_actual, subtype=excluded.subtype,
+                        ai_solution_path=NULL, solution_verified=0
+                        WHERE tasks.content_hash<>excluded.content_hash""",
                         (key,n,BLOCK[n],subtype,t["difficulty"],"КЕГЭ",t["taskId"],
                          f"{BASE}/task?id={t['taskId']}",comment,year,current,condition,t["text"],
                          card.name,json.dumps(files),str(t["key"]),digest.hexdigest(),t["updatedAt"]))
@@ -153,23 +190,43 @@ def main():
     log = QPlainTextEdit()
     log.setReadOnly(True)
     folder = QPushButton("Открыть папку с карточками")
-    for widget in (number, origin, current, run, log, folder):
+    prepare = QPushButton("Подготовить решения · Codex CLI")
+    verify = QPushButton("Проверить решения локально")
+    sync_button = QPushButton("Синхронизировать пилот с Holst")
+    sync_button.setToolTip("ЕГЭ информатика AI · только 10 проверенных комплектов")
+    from PySide6.QtWidgets import QLabel
+    title = QLabel("Сохранённая выборка · задания №1 и №9")
+    for widget in (number, origin, current, run, title, prepare, verify, sync_button, log, folder):
         layout.addWidget(widget)
     process = QProcess(window)
     process.setProcessChannelMode(QProcess.MergedChannels)
     process.readyReadStandardOutput.connect(lambda: log.appendPlainText(
         bytes(process.readAllStandardOutput()).decode("utf8", "replace").rstrip()))
 
-    def start():
-        run.setEnabled(False)
-        process.start(sys.executable, ["-X", "utf8", __file__, "--collect",
+    def controls(busy=False):
+        selection = ROOT / "selection.json"
+        count = len(json.loads(selection.read_bytes())) if selection.exists() else 0
+        title.setText(f"Сохранённая выборка · {count} заданий")
+        for button in (prepare, verify):
+            button.setEnabled(bool(count) and not busy)
+        run.setEnabled(not busy)
+        sync_button.setEnabled(count == 10 and (ROOT / 'boards.json').exists() and not busy)
+
+    def start(action):
+        controls(True)
+        process.start(sys.executable, ["-X", "utf8", __file__, action,
                       str(number.currentIndex()), origin.text(), str(int(current.isChecked()))])
 
     def finished(code, status):
-        run.setEnabled(True)
-        log.appendPlainText("Ошибка загрузки" if code else "Готово")
+        controls()
+        log.appendPlainText("Есть ошибки" if code else "Готово")
 
-    run.clicked.connect(start)
+    controls()
+    run.clicked.connect(lambda: start("--collect"))
+    prepare.clicked.connect(lambda: start("--prepare"))
+    verify.clicked.connect(lambda: start("--verify"))
+    sync_button.clicked.connect(lambda: start("--holst"))
+    process.errorOccurred.connect(lambda _: finished(1, None))
     process.finished.connect(finished)
     folder.clicked.connect(lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(ROOT))))
     window.resize(470, 390)
@@ -181,5 +238,11 @@ if __name__ == "__main__":
     if sys.argv[1:2] == ["--collect"]:
         collect(connect(), [(1, 9), (1,), (9,)][int(sys.argv[2])], sys.argv[3],
                 bool(int(sys.argv[4])), refresh=True)
+    elif sys.argv[1:2] == ["--holst"]:
+        from ege_holst import sync
+        sync(connect(), ROOT)
+    elif sys.argv[1:2] in (["--prepare"], ["--verify"]):
+        from ege_solutions import process
+        sys.exit(process(connect(), ROOT, sys.argv[1] == "--verify"))
     else:
         sys.exit(main())

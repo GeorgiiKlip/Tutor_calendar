@@ -113,15 +113,20 @@ const roots = holst.board.children;
 const find = id => id ? holst.getNodeById(id) : null;
 const fail = problem => ({problem});
 const colors = ["#E53935", "#FB8C00", "#20B15A"];
+const markerSize = 112 / 3;
 const markerX = i => 72 + 156*i;
 const inSlot = (n,i) => n.type==="shape" && n.kind==="ellipse"
     && Math.abs(n.x-markerX(i))<2 && Math.abs(n.y-72)<2
-    && Math.abs(n.width-112)<2 && Math.abs(n.height-112)<2;
+    && [markerSize,112].some(size=>Math.abs(n.width-size)<2 && Math.abs(n.height-size)<2);
 function ready(frames) {
     for (const frame of frames) {
         colors.forEach((fill,i)=>{
-            if (frame.children.some(n=>inSlot(n,i))) return;
-            const dot=holst.createShape({kind:"ellipse",width:112,height:112,fill,strokeColor:fill,strokeWidth:1});
+            const existing=frame.children.find(n=>inSlot(n,i));
+            if (existing) {
+                if (existing.width>100) existing.update({width:markerSize,height:markerSize});
+                return;
+            }
+            const dot=holst.createShape({kind:"ellipse",width:markerSize,height:markerSize,fill,strokeColor:fill,strokeWidth:1});
             frame.appendChild(dot);
             dot.update({x:markerX(i),y:72});
         });
@@ -153,7 +158,8 @@ if (pair.every(Boolean)) return ready(pair);
 if (p.ids.some(Boolean)) return fail("Фрейм удалён или недоступен. Проверьте доску. Дубликаты не создавались.");
 if (names.some((s,i)=>!pair[i] && roots.some(n=>n.type==="frame" && n.label===s)))
     return fail("На доске несколько копий шаблона занятия.");
-const width=4000;
+const width=4000/3, lessonHeight=6500/3, homeworkHeight=4000/3;
+const offset=lessonHeight+700;
 const boxes=roots.map(n=>n.absoluteBounds);
 const occupied=(x,y,w,h)=>boxes.some(b=>b.x<x+w && b.x+b.width>x && b.y<y+h && b.y+b.height>y);
 const row=p.previous.map(ids=>ids.map(find)).filter(a=>a.some(Boolean));
@@ -170,17 +176,18 @@ if (row.length) {
     const right=row.flat().filter(Boolean).map(n=>n.absoluteBounds);
     x=Math.max(...right.map(b=>b.x+b.width))+1200;
     const last=row[row.length-1];
-    y=last[0]?last[0].absoluteBounds.y:last[1].absoluteBounds.y-7200;
-    if (occupied(x,y,width,11200)) x=boxes.reduce((v,b)=>Math.max(v,b.x+b.width+1200),x);
+    y=last[0]?last[0].absoluteBounds.y:last[1].absoluteBounds.y-offset;
+    if (occupied(x,y,width,offset+homeworkHeight)) x=boxes.reduce((v,b)=>Math.max(v,b.x+b.width+1200),x);
 }
 if (pair[0]) {x=pair[0].x; y=pair[0].y;}
-if (pair[1]) {x=pair[1].x; y=pair[1].y-7200;}
-if ((!pair[0] && occupied(x,y,width,6500)) || (!pair[1] && occupied(x,y+7200,width,4000)))
+if (pair[1]) {x=pair[1].x; y=pair[1].y-offset;}
+const homeworkY=y+(pair[0]?pair[0].absoluteBounds.height+700:offset);
+if ((!pair[0] && occupied(x,y,width,lessonHeight)) || (!pair[1] && occupied(x,homeworkY,width,homeworkHeight)))
     return fail("Под фреймом нет свободного места для пары.");
 const make=(i,top,height,fill)=>holst.createFrame({x,y:top,width,height,fill,
     label:names[i],backgroundStyle:"with-border"});
-const lesson=pair[0] || make(0,y,6500,"#F3F8FF");
-const homework=pair[1] || make(1,y+7200,4000,"#FFF9ED");
+const lesson=pair[0] || make(0,y,lessonHeight,"#F3F8FF");
+const homework=pair[1] || make(1,homeworkY,homeworkHeight,"#FFF9ED");
 return ready([lesson,homework]);
 """
 

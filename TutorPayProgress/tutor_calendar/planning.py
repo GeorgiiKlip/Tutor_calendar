@@ -4,6 +4,7 @@ from pathlib import Path
 from xml.etree import ElementTree
 from zipfile import ZipFile
 
+KEGE = r"KEGE-\d+(?:-2[01])?"
 NUMBER = r"\d+(?:[.-]\d+)*[а-яa-z]?"
 GRADES = ["Без оценки", "Легко", "Средне", "Сложно"]
 
@@ -115,13 +116,13 @@ def extract(summary):
     for line in work.splitlines():
         if re.search("не реш|не выполн|не приступ|не разбира|оставил[аи]? на", line, re.I):
             continue
-        hits = list(re.finditer(rf"(?:№\s*|задание\s+|задача\s+|(?=\b\d+\.\d+\.))({NUMBER})\b", line, re.I))
+        hits = list(re.finditer(rf"(?:№\s*|задание\s+|задача\s+|(?=\b\d+\.\d+\.)|(?=\bKEGE-))({KEGE}|{NUMBER})\b", line, re.I))
         for i, hit in enumerate(hits):
             part = line[hit.end():hits[i+1].start() if i+1<len(hits) else None].lower()
             grade = next((j for j, p in enumerate(["легко|🟢|зел[её]н", "средн|🟡|🟠|оранж", "сложно|🔴|красн"],1)
                           if re.search(p, part)), 0)
             if grade or re.search("решил|решен|выполн|разобра|решён|решали", line, re.I):
-                yield hit[1], grade
+                yield hit[1].upper() if hit[1].upper().startswith("KEGE-") else hit[1], grade
 
 
 def recommend(tasks, history, note="", position="", skip=(), summary="", profile="", baseline=None):

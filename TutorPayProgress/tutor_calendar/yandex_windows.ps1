@@ -23,42 +23,31 @@ function Get-Group($window) {
         }
     }
 }
-function Get-Targets {
-    $result = @{}
+$callGroupNames = 'Window 2', '2 window'
+function Get-CallWindow {
+    $target = $null
     foreach ($w in $a::RootElement.FindAll([Windows.Automation.TreeScope]::Children, [Windows.Automation.Condition]::TrueCondition)) {
         if ($w.Current.ClassName -ne 'Chrome_Yandex_WidgetWin_1') { continue }
-        if ((Get-Process -Id $w.Current.ProcessId).Name -ne 'browser') { continue }
         $group = Get-Group $w
-        if (!$group) { continue }
-        $key = switch ($group.name.Trim()) {
-            '2 window' { 'call' }
-            'window 2' { 'call' }
-            'работа' { 'board' }
-            default { continue }
-        }
-        if (!$key) { continue }
-        if ($result.ContainsKey($key)) { throw "Группа «$($group.name)» активна в нескольких окнах." }
-        $result[$key] = $w
+        if (!$group -or $group.name.Trim() -notin $callGroupNames) { continue }
+        if ($target) { throw 'Группа Window 2 активна в нескольких окнах.' }
+        $target = $w
     }
-    return $result
+    return $target
 }
 try {
     $request = [Console]::ReadLine() | ConvertFrom-Json
-    $targets = Get-Targets
-    $names = @{call='2 window'; board='Работа'}
-    foreach ($key in 'call','board') {
-        if ($request.$key -and !$targets[$key]) {
-            throw "Откройте группу «$($names[$key])» в отдельном окне Яндекс Браузера и сделайте её активной."
-        }
-    }
+    $w = Get-CallWindow
     if ($request.check) {
-        foreach ($key in $targets.Keys) {
-            $w = $targets[$key]
+        if ($w) {
             $group = Get-Group $w
-            Write-Output "$key $($w.Current.NativeWindowHandle) $($group.name)"
+            Write-Output "call $($w.Current.NativeWindowHandle) $($group.name)"
         }
         exit 0
     }
+    $url = $request.call
+    if (!$url) { exit 0 }
+    if (!$w) { throw 'Сделайте группу Window 2 активной в Яндекс Браузере.' }
     Add-Type -TypeDefinition @"
 using System;
 using System.Runtime.InteropServices;
@@ -79,51 +68,46 @@ public static class TutorWindow {
     }
 }
 "@
-    foreach ($key in 'call','board') {
-        $url = $request.$key
-        if (!$url) { continue }
-        $w = $targets[$key]
-        $handle = [IntPtr]$w.Current.NativeWindowHandle
-        if ([TutorWindow]::IsIconic($handle)) { [void][TutorWindow]::ShowWindow($handle, 9) }
-        [void][TutorWindow]::SetForegroundWindow($handle)
-        Start-Sleep -Milliseconds 100
-        if ([TutorWindow]::GetForegroundWindow() -ne $handle) {
-            $w.SetFocus()
-            Start-Sleep -Milliseconds 200
-        }
-        $before = Get-Group $w
-        if ([TutorWindow]::GetForegroundWindow() -ne $handle -or !$before -or
-            ($before.name -ne $names[$key] -and !($key -eq 'call' -and $before.name -eq 'window 2'))) {
-            throw "Не удалось активировать окно «$($names[$key])»."
-        }
-        $keys = New-Object -ComObject WScript.Shell
-        for ($attempt=0; $attempt -lt 3; $attempt++) {
-            if ([TutorWindow]::GetForegroundWindow() -ne $handle) { throw 'Окно потеряло фокус.' }
-            if ($attempt -eq 0) {
-                $field = Find-Controls $w '^SmartboxEditField$' | Select-Object -First 1
-                $rect = $field.Current.BoundingRectangle
-                if (!$field.Current.IsOffscreen -and $rect.Width -gt 50 -and [TutorWindow]::GetForegroundWindow() -eq $handle) {
-                    [TutorWindow]::Click([int]($rect.X+$rect.Width/2),[int]($rect.Y+$rect.Height/2))
-                }
-            } else { $keys.SendKeys('^l') }
-            Start-Sleep -Milliseconds 350
-            $edit = $a::FocusedElement
-            if ($edit.Current.ClassName -eq 'SmartboxEditField' -and $edit.Current.ProcessId -eq $w.Current.ProcessId) { break }
-        }
-        if ($attempt -eq 3 -or [TutorWindow]::GetForegroundWindow() -ne $handle) { throw "Не удалось выбрать адресную строку. $($edit.Current.ClassName)" }
-        $value = $edit.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern)
-        $value.SetValue($url)
-        Start-Sleep -Milliseconds 120
-        if (!$edit.Current.HasKeyboardFocus -or [TutorWindow]::GetForegroundWindow() -ne $handle -or
-            $value.Current.Value -cne $url) { throw 'Не удалось подтвердить адрес в Яндекс Браузере.' }
-        $keys.SendKeys('%{ENTER}')
-        for ($i=0; $i -lt 8; $i++) {
-            Start-Sleep -Milliseconds 150
-            $after = Get-Group $w
-            if ($after.name -eq $before.name -and $after.count -gt $before.count) { break }
-        }
-        if ($i -eq 8) { throw "Не удалось подтвердить новую вкладку в группе «$($before.name)»." }
+    $handle = [IntPtr]$w.Current.NativeWindowHandle
+    if ([TutorWindow]::IsIconic($handle)) { [void][TutorWindow]::ShowWindow($handle, 9) }
+    [void][TutorWindow]::SetForegroundWindow($handle)
+    Start-Sleep -Milliseconds 100
+    if ([TutorWindow]::GetForegroundWindow() -ne $handle) {
+        $w.SetFocus()
+        Start-Sleep -Milliseconds 200
     }
+    $before = Get-Group $w
+    if ([TutorWindow]::GetForegroundWindow() -ne $handle -or !$before -or
+        $before.name.Trim() -notin $callGroupNames) {
+        throw 'Не удалось активировать группу Window 2.'
+    }
+    $keys = New-Object -ComObject WScript.Shell
+    for ($attempt=0; $attempt -lt 3; $attempt++) {
+        if ([TutorWindow]::GetForegroundWindow() -ne $handle) { throw 'Окно потеряло фокус.' }
+        if ($attempt -eq 0) {
+            $field = Find-Controls $w '^SmartboxEditField$' | Select-Object -First 1
+            $rect = $field.Current.BoundingRectangle
+            if (!$field.Current.IsOffscreen -and $rect.Width -gt 50 -and [TutorWindow]::GetForegroundWindow() -eq $handle) {
+                [TutorWindow]::Click([int]($rect.X+$rect.Width/2),[int]($rect.Y+$rect.Height/2))
+            }
+        } else { $keys.SendKeys('^l') }
+        Start-Sleep -Milliseconds 350
+        $edit = $a::FocusedElement
+        if ($edit.Current.ClassName -eq 'SmartboxEditField' -and $edit.Current.ProcessId -eq $w.Current.ProcessId) { break }
+    }
+    if ($attempt -eq 3 -or [TutorWindow]::GetForegroundWindow() -ne $handle) { throw "Не удалось выбрать адресную строку. $($edit.Current.ClassName)" }
+    $value = $edit.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern)
+    $value.SetValue($url)
+    Start-Sleep -Milliseconds 120
+    if (!$edit.Current.HasKeyboardFocus -or [TutorWindow]::GetForegroundWindow() -ne $handle -or
+        $value.Current.Value -cne $url) { throw 'Не удалось подтвердить адрес в Яндекс Браузере.' }
+    $keys.SendKeys('%{ENTER}')
+    for ($i=0; $i -lt 8; $i++) {
+        Start-Sleep -Milliseconds 150
+        $after = Get-Group $w
+        if ($after.name -eq $before.name -and $after.count -gt $before.count) { break }
+    }
+    if ($i -eq 8) { throw "Не удалось подтвердить новую вкладку в группе «$($before.name)»." }
 } catch {
     Write-Output $_.Exception.Message
     exit 1

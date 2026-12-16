@@ -1,14 +1,10 @@
-"""Copy indexed topic frames through the local Holst Desktop API."""
+"""Copy whole catalogue frames with Holst Desktop's clipboard shortcuts."""
 import json
 from pathlib import Path
 import re
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
-from urllib.parse import urlsplit
 
-import requests
-
-from . import holst
+from . import holst, catalogue, holst_clipboard
 from .call_links import title_key
 from .reports.settings import STUDENT_NAMES
 
@@ -24,172 +20,124 @@ def source_for(number):
     return next((BOARDS[k] for k, topics in TOPICS.items() if int(number.split(".")[0]) in topics), "")
 
 
+def is_catalogue(board):
+    return board in BOARDS.values() or any(board == b for b, _ in catalogue.boards().values())
+
+
 def destination(student, resources):
     keys = {title_key(student)} | {title_key(k) for k,v in STUDENT_NAMES.items() if v==student}
     boards = {holst.board_id(resources[k][0]) for k in keys if k in resources} - {""}
     if len(boards)!=1:
         raise ValueError("Проверьте привязку доски Holst в карточке занятия ученика.")
     board = boards.pop()
-    if board in BOARDS.values():
+    if is_catalogue(board):
         raise ValueError("У ученика указана доска каталога. Укажите его личную доску.")
     return board
 
 
 FIND = r"""
 const matches = f=>{
-  if(f.type!=="frame") return false;
+  if(f.type!=="frame" || f.parent?.type!=="board") return false;
+  if(p.ids.includes(f.id)) return true;
   const m=f.label.match(/^\s*№?\s*(\d+)(?:\s*[-–—]\s*(\d+))?(?!\d)/);
-  return (m && +m[1]<=p && p<=+(m[2]||m[1])) ||
-    f.children.some(c=>c.type==="image" && Number(c.name.split(".")[0])===p && /^\d+\.\d+\.\d+/.test(c.name));
+  return (m && +m[1]<=p.number && p.number<=+(m[2]||m[1])) ||
+    f.children.some(c=>c.type==="image" && Number(c.name.split(".")[0])===p.number && /^\d+\.\d+\.\d+/.test(c.name));
 };
-return {frames:holst.board.findAll(matches).map(f=>({id:f.id,label:f.label}))};
+const selected = p.selected ? holst.getNodeById(p.selected) : null;
+const frames = p.selected ? (selected && matches(selected) ? [selected] : []) : holst.board.findAll(matches);
+return {frames:frames.map(f=>({id:f.id,label:f.label}))};
 """
 
-READ = """
-const f=holst.getNodeById(p);
-if(!f || f.type!=="frame") return {problem:"Фрейм больше не найден."};
-function pack(c){
-  if(c.type==="group") return {type:"group", children:c.children.map(pack)};
-  const props={x:c.x,y:c.y,rotation:c.rotation,link:c.link};
-  const item={type:c.type,id:c.id,props};
-  const copy=keys=>{for(const k of keys.split(" ")) props[k]=c[k]};
-  if(c.type==="image" || c.type==="file"){
-    item.url=c.sourceUrl;
-    copy("width height name");
-    if(c.type==="image") copy("crop borderRadius strokeWidth strokeStyle strokeColor");
-  }else if(c.type==="text"){
-    copy("width fontSize lineHeight horizontalAlign textColor fill textBackgroundColor");
-    props.html=c.richText;
-    item.font=c.fontFamily;
-  }else if(c.type==="drawing"){
-    copy("mode path color strokeWidth scale");
-  }else if(c.type==="table"){
-    copy("fill strokeColor borderRadius fontSize horizontalAlign verticalAlign");
-    props.rows=c.numRows; props.columns=c.numColumns;
-    item.widths=Array.from({length:c.numColumns},(_,i)=>c.columnAt(i).width);
-    item.heights=Array.from({length:c.numRows},(_,i)=>c.rowAt(i).height);
-    item.cells=item.heights.map((_,r)=>item.widths.map((_,j)=>({html:c.cellAt(r,j).richText})));
-    item.merges=c.merges;
-  }else throw Error("Неизвестный тип объекта: "+c.type);
-  return item;
+FIND_KEGE = """
+const wanted = new Set(p.map(key=>key+".png"));
+const frames = new Map();
+for (const node of holst.board.findAll(n=>n.type==="image" && wanted.has(n.name))) {
+    let root = node;
+    while (root.parent && root.parent.type!=="board") root = root.parent;
+    if (root.type!=="frame" || !wanted.delete(node.name))
+        return {problem:"Проверьте привязку карточки "+node.name+" к фрейму КЕГЭ."};
+    frames.set(root.id, {id:root.id,label:root.label});
 }
-return {label:f.label,width:f.width,height:f.height,fill:f.fill,
-        backgroundStyle:f.backgroundStyle,items:f.children.map(pack)};
+if (wanted.size) return {problem:"Некоторые карточки КЕГЭ не найдены на исходной доске."};
+return {frames:[...frames.values()]};
 """
+
 
 EXISTING = """
-return {labels:holst.board.children.filter(n=>n.type==="frame").map(n=>n.label)};
-"""
-
-WRITE = """
-const roots=holst.board.children;
-if(roots.some(n=>n.type==="frame" && n.label===p.label)) return {added:false};
-const boxes=roots.map(n=>n.absoluteBounds);
-const x=boxes.reduce((v,b)=>Math.max(v,b.x+b.width+600),0);
-const y=boxes.reduce((v,b)=>Math.min(v,b.y),0);
-const f=holst.createFrame({x,y,label:p.label,width:p.width,height:p.height,
-                            fill:p.fill,backgroundStyle:p.backgroundStyle});
-async function make(it){
-  const a=it.props;
-  if(it.type==="group"){
-    const members=[];
-    for(const child of it.children) members.push(await make(child));
-    return holst.group(members);
-  }
-  if(it.type==="text" && it.font){
-    await holst.loadFontAsync(it.font);
-    a.fontFamily=it.font;
-  }
-  const c=it.type==="image"?holst.createImage(a):
-          it.type==="file"?holst.createFile(a):
-          it.type==="text"?holst.createText(a):
-          it.type==="table"?holst.createTable(a):holst.createDrawing(a);
-  f.appendChild(c);
-  if(it.type==="table"){
-    c.setCells(it.cells);
-    it.widths.forEach((v,i)=>c.resizeColumn(i,v));
-    it.heights.forEach((v,i)=>c.resizeRow(i,v));
-    for(const m of it.merges) c.mergeCells(m);
-  }
-  return c;
+const byLabel=new Map();
+for(const node of holst.board.children) {
+  if(node.type==="frame" && !byLabel.has(node.label)) byLabel.set(node.label,node);
 }
-for(const it of p.items) await make(it);
-if(f.children.length!==p.items.length) throw Error("Не все объекты перенесены");
-return {added:true,id:f.id,resultLink:holst.getResultLink(f.id)};
+const copies={};
+for(const frame of p){
+  const known=frame.copyId ? holst.getNodeById(frame.copyId) : null;
+  const node=known?.type==="frame" ? known : byLabel.get(frame.label);
+  if(node) copies[frame.id]=node.id;
+}
+return {copies};
 """
 
 
 def invoke(client, script, data, description):
-    return client.run("const p="+json.dumps(data)+";\n"+script,description)
+    return client.run("const p="+json.dumps(data)+";\n"+script, description)
 
 
-def tool_data(client, name, **kwargs):
-    for part in client.tool(name, boardId=client.board, **kwargs):
-        if part.get("text","").startswith("{"):
-            reply=json.loads(part["text"])
-            return reply.get("data",reply)
-    raise RuntimeError("Не удалось получить данные Holst.")
+def find_copies(client, frames, known, report):
+    query = [dict(id=f["id"], label=f["label"], copyId=known.get(f["id"])) for f in frames]
+    copies = invoke(client, EXISTING, query, "Проверить существующие фреймы")["copies"]
+    for frame in frames:
+        frame_id = frame["id"]
+        copy_id = copies.get(frame_id)
+        remembered = copy_id or known.get(frame_id)
+        if remembered:
+            report(frame_id, remembered, bool(copy_id))
+    return copies
 
 
-def assets(items):
-    for item in items:
-        if item["type"] in ("file","image"):
-            yield item
-        yield from assets(item.get("children",[]))
+def check_copies(target, frames, known, report):
+    with closing(holst.Desktop()) as client:
+        client.connect(target, start_app=False)
+        find_copies(client, frames, known, report)
 
 
-def local(url):
-    u=urlsplit(url)
-    return u.scheme=="http" and u.hostname in ("127.0.0.1","localhost","::1")
+def copy_frames(src, target, frames, progress, known, report):
+    with holst_clipboard.macro(), closing(holst.Desktop()) as dst:
+        dst.connect(target, start_app=False)
+        copies = find_copies(dst, frames, known, report)
+        pending = [frame for frame in frames if frame["id"] not in copies]
+        for index, frame in enumerate(pending, 1):
+            prefix = f"Фрейм {index} из {len(pending)}"
+            progress(f"{prefix} · {frame['label']}")
+            copy_id = holst_clipboard.copy_frame(src, dst, frame, prefix, progress)
+            report(frame["id"], copy_id, True)
+        return len(pending)
 
 
-def transfer(pair):
-    item, upload = pair
-    url = item.pop("url") or ""
-    u = urlsplit(url)
-    submit = upload["submitUrl"]
-    if not local(submit) or not (local(url) or (u.scheme=="https" and (u.hostname or "").endswith(".holst.so"))):
-        raise RuntimeError("Не удалось подтвердить адрес файла Holst.")
-    with requests.Session() as session:
-        session.trust_env=False
-        content=session.get(url,timeout=(6,60),allow_redirects=False)
-        if content.status_code!=200 or not content.content:
-            raise RuntimeError("Holst не отдал исходный файл.")
-        response=session.post(submit,files={"file":(item["props"]["name"],content.content,
-                              content.headers.get("Content-Type","application/octet-stream"))},
-                              timeout=(6,90),allow_redirects=False)
-        response.raise_for_status()
-        result=response.json()
-        item["props"]["assetId"]=result.get("data",result)["assetId"]
+def copy_kege(number, target, keys, progress, known, report):
+    board = catalogue.boards().get(number, ("", ""))[0]
+    if not board or not target or is_catalogue(target) or not keys:
+        raise ValueError("Проверьте подборку КЕГЭ и доску ученика.")
+    with closing(holst.Desktop()) as src:
+        src.connect(board, start_app=False)
+        frames = invoke(src, FIND_KEGE, sorted(keys), "Найти внешние фреймы КЕГЭ")["frames"]
+        added = copy_frames(src, target, frames, progress, known, report)
+    return f"Добавлено фреймов: {added}. Уже на доске: {len(frames)-added}."
 
 
-def copy_topic(source, target, number, progress):
-    if not source or source!=source_for(number) or not target or target in BOARDS.values():
+def copy_topic(source, target, number, progress, selected=None, *, known=None, report=None):
+    if not source or source != source_for(number) or not target or is_catalogue(target):
         raise ValueError("Проверьте номер задания и доску ученика.")
-    with closing(holst.Desktop()) as src, closing(holst.Desktop()) as dst:
-        src.connect(source)
-        frames=invoke(src,FIND,int(number.split(".")[0]),"Найти фреймы по номеру")["frames"]
+    with closing(holst.Desktop()) as src:
+        src.connect(source, start_app=False)
+        in_index = catalogue.FRAME_INDEX.get(number, [])
+        ids = [frame["id"] for frame in in_index]
+        query = {"number": int(number.split(".")[0]), "selected": selected, "ids": ids}
+        frames = invoke(src, FIND, query, "Найти фреймы по номеру")["frames"]
         if not frames:
+            if selected:
+                raise RuntimeError("Выбранный фрейм больше не найден на исходной доске.")
             return "Для этого номера на исходной доске нет фреймов."
-        dst.connect(target)
-        labels=set(invoke(dst,EXISTING,None,"Проверить существующие фреймы")["labels"])
-        added=0
-        for i, frame in enumerate(frames,1):
-            if frame["label"] in labels:
-                continue
-            progress(f"Перенос фрейма {i} из {len(frames)}…")
-            payload=invoke(src,READ,frame["id"],"Прочитать содержимое фрейма")
-            if payload["label"]!=frame["label"]:
-                raise RuntimeError("Исходный фрейм переименован. Повторите перенос.")
-            files=list(assets(payload["items"]))
-            for start in range(0,len(files),10):
-                batch=files[start:start+10]
-                uploads=tool_data(dst,"upload_assets",count=len(batch))["uploads"]
-                if len(uploads)!=len(batch):
-                    raise RuntimeError("Holst не выдал все адреса загрузки.")
-                with ThreadPoolExecutor(max_workers=4) as pool:
-                    list(pool.map(transfer,zip(batch,uploads)))
-            result=invoke(dst,WRITE,payload,"Добавить фрейм с заданиями")
-            added+=int(result["added"])
-            labels.add(frame["label"])
-        return f"Добавлено фреймов: {added}. Уже на доске: {len(frames)-added}."
+        added = copy_frames(src, target, frames, progress, known or {}, report or (lambda *_: None))
+    if selected:
+        return ("Добавлен на доску · " if added else "Уже на доске · ") + frames[0]["label"]
+    return f"Добавлено фреймов: {added}. Уже на доске: {len(frames)-added}."

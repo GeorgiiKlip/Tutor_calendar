@@ -44,6 +44,22 @@ ColumnLayout {
             currentIndex: model.indexOf(s.student)
             onActivated: { backend.open(currentText); scroll.contentItem.contentY=0; search.clear(); topic.currentIndex=0 }
         }
+        ComboBox {
+            objectName: "kegePicker"
+            Layout.preferredWidth: 165
+            enabled: !!s.student
+            displayText: "Банк КЕГЭ"
+            model: backend.kegeNumbers()
+            textRole: "n"
+            delegate: ItemDelegate {
+                required property var modelData
+                text: "№"+modelData.n+"   "+modelData.title
+                width: parent ? parent.width : 440
+            }
+            popup.width: 440
+            popup.x: width - 440
+            onActivated: bank.start(model[index], true)
+        }
         Button { text: "План обучения ⚙"; enabled: !!s.student; onClicked: plan.open() }
     }
     Body { visible: !s.student; text: "Загрузите в календаре неделю с занятиями учеников." }
@@ -67,9 +83,13 @@ ColumnLayout {
                             text: backend.frameStatus.busy ? "Перенос в Holst…" : "Добавить фреймы на доску"
                             visible: !!r.primary
                             enabled: backend.frameStatus.available && !backend.frameStatus.busy
-                            onClicked: backend.sendFrames()
+                            onClicked: {
+                                const item=(s.rows || []).find(t=>t.n===r.primary)
+                                if (item && backend.kegeBoard(item.n)) bank.start(item)
+                                else backend.sendFrames()
+                            }
                             ToolTip.visible: hovered
-                            ToolTip.text: "Все фреймы этого номера → "+s.student
+                            ToolTip.text: "Выбрать материалы для "+s.student
                         }
                         Button { text: "Открыть задание"; visible: !!r.primary; highlighted: true; background: Rectangle { radius: 8; color: "#235da5" } onClicked: task.open() }
                     }
@@ -156,7 +176,7 @@ ColumnLayout {
                                                 spacing: 2
                                                 Body { text: "№ "+tile.t.n+"  "+tile.t.title; font.bold: true }
                                                 Body {
-                                                    text: tile.t.indexed ? "Задачи   "+tile.t.solved+" из "+tile.t.indexed+"   ›" : "Нет задач в каталоге"
+                                                    text: tile.t.indexed ? "Фреймы и задачи   "+tile.t.solved+" из "+tile.t.indexed+"   ›" : "Нет задач в каталоге"
                                                     color: "#235da5"
                                                     font.pixelSize: 13
                                                 }
@@ -336,36 +356,83 @@ ColumnLayout {
     }
     Sheet {
         id: bank
+        objectName: "taskBank"
+        property var allTasks: []
+        property var allFrames: []
+        property string boardUrl
+        readonly property bool kege: sourceBox.currentIndex===0
         property var topicItem: ({})
-        property var tasks: []
+        readonly property var tasks: allTasks.filter(t=>!!t.kege===bank.kege)
+        readonly property var frames: allFrames.filter(f=>!!f.kege===bank.kege)
+        property var copies: ({})
+        property var expanded: ({})
+        property string owner
+        property string feedback
+        function reload() {
+            allTasks=backend.topicTasks(topicItem.n)
+            allFrames=backend.topicFrames(topicItem.n)
+            boardUrl=backend.kegeBoard(topicItem.n)
+            copies=backend.frameCopies()
+            feedback=backend.frameMessage(topicItem.n)
+        }
         title: "№ "+(topicItem.n || "")+"   "+(topicItem.title || "")+"   /   "+(s.student || "")
-        function start(t) {
+        function start(t, forceKege) {
+            backend.refreshBank()
             topicItem=t
-            tasks=backend.topicTasks(t.n)
+            owner=s.student; expanded=({}); reload()
+            sourceBox.currentIndex=forceKege || allTasks.some(t=>t.kege) ? 0 : 1
             query.clear()
             filterBox.currentIndex=0
             open()
             taskList.positionViewAtBeginning()
         }
+        onOpened: backend.checkTopicFrames(owner, topicItem.n)
         Connections {
             target: backend
             function onChanged() {
-                if (bank.visible) bank.tasks=backend.topicTasks(bank.topicItem.n)
+                if (!bank.visible) return
+                if (bank.owner!==s.student) bank.close()
+                else bank.reload()
+            }
+            function onCopyChanged() {
+                if (bank.visible) bank.feedback=backend.frameMessage(bank.topicItem.n)
+            }
+            function onFramePresenceChanged() {
+                if (bank.visible) bank.copies=backend.frameCopies()
             }
         }
         contentItem: ColumnLayout {
             spacing: 8
             RowLayout {
+                ComboBox {
+                    id: sourceBox
+                    objectName: "bankSource"
+                    model: ["КЕГЭ", "Старый каталог"]
+                    onActivated: { query.clear(); filterBox.currentIndex=0; bank.expanded=({}); taskList.positionViewAtBeginning() }
+                }
                 Body { text: "Делали "+bank.tasks.filter(x=>x.done).length+" из "+bank.tasks.length; font.bold: true }
-                Button { text: "Доска Holst"; visible: bank.tasks.length>0; onClicked: Qt.openUrlExternally(bank.tasks[0].board) }
+                Button {
+                    objectName: "sendTopicFrames"
+                    text: "Все фреймы ученику"
+                    visible: bank.frames.some(frame => !!frame.id)
+                    enabled: !backend.frameStatus.busy
+                    onClicked: bank.kege ? backend.sendKegeFrames(bank.owner, bank.topicItem.n, "")
+                                         : backend.sendTopicFrames(bank.owner, bank.topicItem.n)
+                }
+                Button { text: "Доска Holst"; visible: bank.kege ? !!bank.boardUrl : bank.tasks.length>0; onClicked: Qt.openUrlExternally(bank.kege ? bank.boardUrl : bank.tasks[0].board) }
                 Button { text: "Закрыть"; onClicked: bank.close() }
             }
-            Body { text: "Отметки учитывают только попытки с полным индексом задачи."; font.pixelSize: 13 }
-            RowLayout {
-                TextField { id: query; Layout.fillWidth: true; placeholderText: "Индекс, подтема или источник" }
-                ComboBox { id: filterBox; model: ["Все задачи","Делали","Не делали"] }
+            Body {
+                text: bank.kege ? "Фреймы КЕГЭ копируются целиком, включая ответы и решения." : ""
+                visible: bank.kege
+                font.pixelSize: 13
             }
-            Body { text: !bank.tasks.length ? "В каталоге Holst пока нет задач по этой теме." : taskList.count ? "" : "По этому фильтру задач нет." }
+            RowLayout {
+                TextField { id: query; onTextChanged: bank.expanded=({}); Layout.fillWidth: true; placeholderText: "Индекс, подтема или источник" }
+                ComboBox { id: filterBox; onActivated: bank.expanded=({}); model: ["Все задачи","Делали","Не делали"] }
+            }
+            Body { text: bank.feedback; color: "#235da5"; font.bold: true }
+            Body { text: !bank.frames.length ? "В каталоге Holst пока нет задач по этой теме." : taskList.count ? "" : "По этому фильтру задач нет." }
             ListView {
                 id: taskList
                 objectName: "indexedTasks"
@@ -373,37 +440,109 @@ ColumnLayout {
                 Layout.fillHeight: true
                 clip: true
                 spacing: 4
-                model: bank.tasks.filter(x=>
-                    (filterBox.currentIndex===0 || x.done===(filterBox.currentIndex===1)) &&
-                    (x.n+" "+x.title).toLowerCase().includes(query.text.trim().toLowerCase()))
+                model: {
+                    const term=query.text.trim().toLowerCase()
+                    const mode=filterBox.currentIndex
+                    return bank.frames.map(f=>{
+                        const match=f.label.toLowerCase().includes(term)
+                        const rows=f.items.filter(t=>
+                            (mode===0 || t.done===(mode===1)) &&
+                            (match || (t.n+" "+t.title).toLowerCase().includes(term)))
+                        return {key:f.id,title:f.label,rows:rows,empty:!f.items.length && match && mode===0}
+                    }).filter(f=>f.rows.length || f.empty)
+                }
                 ScrollBar.vertical: ScrollBar {}
-                delegate: Rectangle {
-                    id: entry
+                delegate: Column {
+                    id: group
                     required property var modelData
                     width: taskList.width-14
-                    implicitHeight: Math.max(60,taskRow.implicitHeight+12)
-                    color: modelData.done ? "#edf8f2" : "#f4f6fa"
-                    radius: 8
+                    spacing: 4
+                    readonly property bool opened: bank.expanded[modelData.key] ?? (query.text.length>0 || filterBox.currentIndex!==0)
+                    readonly property var copyState: bank.copies[modelData.key]
+                    readonly property bool remembered: group.copyState !== undefined
+                    readonly property bool onBoard: group.copyState?.present === true
                     RowLayout {
-                        id: taskRow
-                        anchors.centerIn: parent
-                        width: parent.width-22
-                        spacing: 14
-                        Label { text: entry.modelData.n; font.bold: true; color: "#214e89"; Layout.preferredWidth: 84 }
-                        Body { text: entry.modelData.title }
-                        ColumnLayout {
-                            Layout.preferredWidth: 185
-                            Layout.maximumWidth: 185
-                            Body {
-                                text: entry.modelData.done ? "✓ Делали   ·   "+entry.modelData.grade : "○ Не делали"
-                                color: entry.modelData.done ? "#13734a" : "#586b81"
+                        width: parent.width
+                        Button {
+                            objectName: "toggleFrame"
+                            Layout.fillWidth: true
+                            Layout.preferredWidth: 1
+                            enabled: group.modelData.rows.length>0
+                            contentItem: Label {
+                                text: (group.opened ? "▾  " : "▸  ")+group.modelData.title+"    ·    "+group.modelData.rows.filter(t=>t.done).length+" из "+group.modelData.rows.length
+                                wrapMode: Text.Wrap
                                 font.bold: true
+                                color: "#214e89"
+                                verticalAlignment: Text.AlignVCenter
                             }
-                            Body { text: entry.modelData.stamp; font.pixelSize: 13 }
+                            onClicked: {
+                                let next=Object.assign({},bank.expanded)
+                                next[group.modelData.key]=!group.opened
+                                bank.expanded=next
+                            }
+                        }
+                        Rectangle {
+                            objectName: "frameRefreshedMarker"
+                            visible: group.onBoard && group.copyState?.refreshed === true
+                            Layout.preferredWidth: 18
+                            Layout.preferredHeight: 18
+                            radius: width / 2
+                            color: "#be343a"
+                            Accessible.role: Accessible.Indicator
+                            Accessible.name: "Обновление фрейма выполнено"
+                            Label { anchors.centerIn: parent; text: "✓"; color: "white"; font.pixelSize: 13; font.bold: true }
+                            HoverHandler { id: refreshedHover }
+                            ToolTip.visible: refreshedHover.hovered
+                            ToolTip.text: "Обновление фрейма выполнено"
+                        }
+                        Label {
+                            objectName: "framePresence"
+                            visible: !!group.modelData.key && group.remembered
+                            text: group.onBoard ? "На доске" : "Не найден на доске"
+                            color: group.onBoard ? "#13734a" : "#586b81"
                         }
                         Button {
-                            text: "+ Попытка"
-                            onClicked: add.start({n:entry.modelData.n,title:entry.modelData.title,topic:bank.topicItem.title})
+                            objectName: "sendFrame"
+                            visible: !!group.modelData.key
+                            enabled: !backend.frameStatus.busy
+                            text: group.remembered ? "Обновить" : "Фрейм ученику"
+                            ToolTip.visible: hovered && group.remembered
+                            ToolTip.text: "Проверить фрейм на доске и добавить заново, если его нет"
+                            onClicked: bank.kege ? backend.sendKegeFrames(bank.owner, bank.topicItem.n, group.modelData.key)
+                                                 : backend.sendFrame(bank.owner, bank.topicItem.n, group.modelData.key, group.remembered)
+                        }
+                    }
+                    Repeater {
+                        model: group.opened ? group.modelData.rows : []
+                        delegate: Rectangle {
+                            id: entry
+                            required property var modelData
+                            width: taskList.width-14
+                            implicitHeight: Math.max(60,taskRow.implicitHeight+12)
+                            color: modelData.done ? "#edf8f2" : "#f4f6fa"
+                            radius: 8
+                            RowLayout {
+                                id: taskRow
+                                anchors.centerIn: parent
+                                width: parent.width-22
+                                spacing: 14
+                                Label { text: entry.modelData.n; font.bold: true; color: "#214e89"; Layout.preferredWidth: 127 }
+                                Body { text: entry.modelData.title }
+                                ColumnLayout {
+                                    Layout.preferredWidth: 185
+                                    Layout.maximumWidth: 185
+                                    Body {
+                                        text: entry.modelData.done ? "✓ Делали   ·   "+entry.modelData.grade : "○ Не делали"
+                                        color: entry.modelData.done ? "#13734a" : "#586b81"
+                                        font.bold: true
+                                    }
+                                    Body { text: entry.modelData.stamp; font.pixelSize: 13 }
+                                }
+                                Button {
+                                    text: "+ Попытка"
+                                    onClicked: add.start({n:entry.modelData.n,title:entry.modelData.title,topic:bank.topicItem.title})
+                                }
+                            }
                         }
                     }
                 }

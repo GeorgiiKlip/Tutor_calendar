@@ -7,6 +7,7 @@ import QtCore
 ApplicationWindow {
     id: window
     required property var calendar
+    AssistantWindow { id: assistantWindow; agent: window.calendar.assistant }
     property string section: "calendar"
     property string selectedKey: ""
     readonly property var selectedLesson: calendar.state.lessons.find(lesson => lesson.key === selectedKey) || null
@@ -38,9 +39,10 @@ ApplicationWindow {
     }
 
     onClosing: close => {
-        if (closeApproved)
+        if (closeApproved || (!calendar.saving && !calendar.pendingCount)) {
+            assistantWindow.close()
             return
-        if (calendar.saving || calendar.pendingCount) {
+        } else {
             close.accepted = false
             if (!calendar.saving)
                 closeDialog.open()
@@ -71,13 +73,14 @@ ApplicationWindow {
         RowLayout {
             Layout.fillWidth: true
             Button { text: "Календарь"; highlighted: window.section === "calendar"; onClicked: window.section = "calendar" }
-            Button { text: "Поступления (" + calendar.incomeList.length + ")"; onClicked: incomeDialog.open() }
+            Button { text: (window.width < 1000 ? "₽ (" : "Поступления (") + calendar.incomeList.length + ")"; onClicked: incomeDialog.open() }
             Button { text: "Зарплата"; highlighted: window.section === "salary"; onClicked: window.section = "salary" }
             Button { text: "Диаграмма"; highlighted: window.section === "chart"; onClicked: window.section = "chart" }
+            Button { text: "AI-помощник"; onClicked: assistantWindow.launch() }
             Item { Layout.fillWidth: true }
-            Button { text: "Открыть Excel"; onClicked: calendar.open_excel() }
+            Button { text: window.width < 1000 ? "Excel" : "Открыть Excel"; onClicked: calendar.open_excel() }
             Button {
-                text: "⚙  Настройки"
+                text: window.width < 1100 ? "⚙" : "⚙  Настройки"
                 onClicked: settingsMenu.open()
                 Menu {
                     id: settingsMenu
